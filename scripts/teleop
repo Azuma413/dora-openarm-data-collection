@@ -4,8 +4,10 @@
 #   scripts/teleop                       # ROBOT=pedestal-zed
 #   ROBOT=pedestal TABLE_Z=-0.3 scripts/teleop
 #
-# It sets up the Quest over USB (adb reverse, and a TURN relay unless one is
-# already listening), starts dataflow.yaml with LEADER=webxr under the ZED
+# It checks the robot first (scripts/lib/preflight.sh: brings can0/can1 up with
+# sudo if they are down, refuses to start next to a running dataflow, checks the
+# cameras), sets up the Quest over USB (adb reverse, and a TURN relay unless one
+# is already listening), starts dataflow.yaml with LEADER=webxr under the ZED
 # SDK's group when this shell is not in it yet, and turns every Enter typed
 # here into the UI's Enter (POST /proceed), which moves the left arm's intro on.
 # Ctrl+C stops the dataflow.
@@ -17,6 +19,9 @@ cd "$(dirname "$0")/.."
 export LEADER="${LEADER:-webxr}"
 export ROBOT="${ROBOT:-pedestal-zed}"
 ui=http://localhost:8000
+
+. scripts/lib/preflight.sh
+preflight_robot
 
 if adb get-state >/dev/null 2>&1; then
   adb reverse tcp:8443 tcp:8443 >/dev/null
@@ -33,19 +38,7 @@ if ! ss -ltn | grep -q '127\.0\.0\.1:3479 '; then
   turn=$!
 fi
 
-run='. .venv/bin/activate && exec scripts/dora-envsubst run dataflow.yaml --uv'
-# Its own process group, so that Ctrl+C reaches dora through sg as well.
-if id -nG | grep -qw zed || [ ! -d /usr/local/zed ]; then
-  setsid sh -c "$run" &
-else
-  setsid sg zed -c "$run" &
-fi
-dora=$!
-
-stop() {
-  kill -INT -- "-$dora" 2>/dev/null || true
-}
-trap stop INT TERM
+start_dataflow
 
 echo "The arms start moving now. Enter here = Enter in the UI ($ui). Ctrl+C stops."
 while kill -0 "$dora" 2>/dev/null; do
@@ -57,5 +50,5 @@ while kill -0 "$dora" 2>/dev/null; do
     fi
   fi
 done
-wait "$dora" || true
+wait_for_dataflow
 [ -n "$turn" ] && kill "$turn" 2>/dev/null || true

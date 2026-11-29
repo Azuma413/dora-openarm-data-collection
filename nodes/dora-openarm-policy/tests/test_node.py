@@ -339,3 +339,48 @@ def test_the_stall_check_runs_once_a_second_while_running(node):
     checks = [line for line in lines if "stall check" in line]
     assert checks and "R: target" in checks[0] and "L: target" in checks[0]
     assert set(node.diag) == {"right", "left"} and "verdict" in node.diag["right"]
+
+
+class FakeFK:
+    """Wrists from the first joint of each arm: right below the left when pressing."""
+
+    def wrists(self, q16):
+        return {"right": np.array([0.29, 0.03, -0.26]), "left": np.array([0.28, 0.08, -0.14 + 0.0 * q16[8]])}
+
+
+def test_the_lift_starts_on_a_press_once_per_run_and_steers_the_chunks(node, monkeypatch):
+    node.policy = FakePolicy()
+    node.fk = FakeFK()
+    feed_world(node)
+    node.bbox = [0.4, 0.4, 0.6, 0.6]
+    node.shared.requests.put(("action", "start"))
+    node.on_event(ev("tick", pa.array([0])))
+    chunk = np.tile(np.full(16, 0.1), (30, 1))
+    node.results.put(("chunk", chunk, time.monotonic(), node.ctl.run_id, {"latency_ms": 1}))
+    node.on_event(ev("tick", pa.array([0])))
+    node._run_started -= 5.0
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    for _ in range(50):  # 1 s of still hands, 50 Hz
+        clock[0] += 0.02
+        node.on_event(ev("state_left", state(np.full(8, 0.1)), start_epoch=1))
+    assert node.lift_plan is not None and node.lift_run == node.ctl.run_id
+    assert node._replan_now.is_set()
+    steer = node._lift_steering(node.lift_plan.t0)
+    assert set(steer) == {"reward", "guidance", "refine"} and steer["guidance"] == pytest.approx(0.1)
+    # The window over: the result is logged, and no second lift in this run.
+    clock[0] += 2.0
+    node.on_event(ev("state_left", state(np.full(8, 0.1)), start_epoch=1))
+    assert node.lift_plan is None and node.lift_last is not None
+    for _ in range(50):
+        clock[0] += 0.02
+        node.on_event(ev("state_left", state(np.full(8, 0.1)), start_epoch=1))
+    assert node.lift_plan is None
+
+
+def test_lift_is_refused_without_the_small_flow_policy(node):
+    lines = []
+    node.log = lines.append
+    node.fk = None
+    node._start_lift(time.monotonic(), "test")
+    assert node.lift_plan is None and "small flow" in lines[-1]

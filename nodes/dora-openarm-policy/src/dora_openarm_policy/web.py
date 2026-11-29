@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from typing import Any
 
-ACTIONS = frozenset({"start", "stop", "voice_stop", "proceed", "reset", "test", "snapshot"})
+ACTIONS = frozenset({"start", "stop", "voice_stop", "proceed", "reset", "test", "snapshot", "lift"})
 # An utterance longer than this (16 kHz mono 16-bit WAV, ~60 s) is refused.
 MAX_VOICE_BYTES = 2_000_000
 
@@ -180,6 +180,9 @@ def make_handler(shared: Shared):
                 except (TypeError, ValueError):
                     self._json({"error": "bad id"}, HTTPStatus.BAD_REQUEST)
                     return
+                self._json({"ok": True})
+            elif path == "/lift_auto":
+                shared.requests.put(("lift_auto", bool(body.get("auto"))))
                 self._json({"ok": True})
             elif path == "/vad_stats":
                 if isinstance(body, dict):

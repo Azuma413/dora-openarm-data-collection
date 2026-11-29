@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Voice-driven patch application in one command: say where, the robot does it.
+#
+#   scripts/voice                       # small flow policy, ROBOT=pedestal-zed
+#   POLICY=molmoact2 scripts/voice      # MolmoAct2 instead
+#   NO_BROWSER=1 scripts/voice          # don't open the browser
+#
+# It checks the robot (scripts/lib/preflight.sh: can0/can1 up, brought up with
+# sudo if not; no dataflow already running; the cameras), the OpenAI key in .env
+# and the microphone, starts dataflow.yaml with LEADER=policy, and once the
+# policy UI answers opens it in the browser listening already
+# (http://localhost:8010/?voice=1). The first time the browser asks to use the
+# microphone; allow it. If it says so, click the page once to start the audio.
+#
+# Then: the left arm turns and opens; put the patch in and press Enter here (or
+# "湿布を受け取った" in the UI). Say where first or after: it starts once the
+# patch is in. Say
+# "左肩の上に貼って", answer its questions, and it starts. Speak at any time to
+# stop it ("もっと上", "止まって"). Ctrl+C here stops everything.
+#
+# The arms move as soon as it starts: the data collection UI starts them.
+set -eu
+cd "$(dirname "$0")/.."
+
+export LEADER=policy
+export ROBOT="${ROBOT:-pedestal-zed}"
+port="${POLICY_UI_PORT:-8010}"
+
+[ -x .venv-policy/bin/dora-openarm-policy ] || {
+  echo "No .venv-policy yet: run scripts/policy-setup first." >&2
+  exit 1
+}
+. scripts/lib/preflight.sh
+
+# The voice assistant needs the key (the node reads .env itself; this only warns).
+if [ -n "${OPENAI_API_KEY:-}" ] || grep -qE '^\s*(export\s+)?OPENAI_API_KEY=.+' .env 2>/dev/null; then
+  preflight_say "OpenAI key ok"
+else
+  preflight_fail "no OPENAI_API_KEY in .env (see .env.example): the voice dialogue would be off"
+fi
+if command -v wpctl >/dev/null && ! wpctl inspect @DEFAULT_AUDIO_SOURCE@ >/dev/null 2>&1; then
+  preflight_fail "no microphone (no default audio source); plug it in"
+fi
+preflight_say "microphone: $(wpctl inspect @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | sed -n 's/.*node.description = "\(.*\)"/\1/p' | head -1)"
+
+preflight_robot
+start_dataflow
+
+url="http://localhost:$port/?voice=1"
+echo "The arms start moving now. Waiting for the policy to load... (Enter here = 湿布を受け取った)"
+(
+  for _ in $(seq 1 120); do
+    kill -0 "$dora" 2>/dev/null || exit 0
+    if curl -s -m 1 -o /dev/null "http://localhost:$port/status"; then
+      echo "Policy UI ready: $url  (Ctrl+C here stops everything)"
+      [ -n "${NO_BROWSER:-}" ] || xdg-open "$url" >/dev/null 2>&1 || true
+      exit 0
+    fi
+    sleep 1
+  done
+  echo "The policy UI did not answer within 2 minutes; see the dora output above." >&2
+) &
+
+forward_enter_to_policy "$port"
+wait_for_dataflow

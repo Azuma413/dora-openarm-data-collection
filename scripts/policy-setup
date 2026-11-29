@@ -19,6 +19,8 @@ pip() { uv pip install --python "$py" --index-strategy unsafe-best-match --extra
 
 pip "${torch_pins[@]}"
 pip "${torch_pins[@]}" "dora-rs==1.0.1" -e nodes/dora-openarm-policy pytest
+# Forward kinematics for the left-arm lift (lift.py): the same MJCF as the IK.
+pip "${torch_pins[@]}" "mujoco>=3.6" -e lib/openarm_mujoco
 
 git submodule update --init lib/molmoact2
 experiments=lib/molmoact2/experiments

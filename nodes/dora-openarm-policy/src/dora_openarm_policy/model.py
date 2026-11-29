@@ -98,11 +98,17 @@ class Policy:
         state16: np.ndarray,
         bbox_1280: np.ndarray,
         seed: int | None = None,
+        reward=None,
+        guidance: float = 0.0,
+        refine: int = 1,
     ) -> np.ndarray:
         """``seed``: the flow's starting noise; the same seed gives the same chunk for
-        the same observation (None: fresh noise)."""
+        the same observation (None: fresh noise). ``reward``: a differentiable
+        R(actions (1, H, 16) unnormalized) to steer the flow with (VLS, lift.py)."""
         if seed is not None:
             self.torch.manual_seed(seed)
+        if reward is not None and guidance > 0:
+            return self._predict_steered(head_rgb, wrist_rgb, state16, bbox_1280, reward, guidance, refine)
         chunk = self.inner.predict(
             head_rgb,
             wrist_rgb,
@@ -112,6 +118,45 @@ class Policy:
         )
         self.torch.cuda.synchronize()
         return np.asarray(chunk, np.float64)
+
+    def _predict_steered(
+        self, head_rgb, wrist_rgb, state16, bbox_1280, reward, guidance, refine
+    ) -> np.ndarray:
+        """SmallFlowPolicy.predict with VLS's gradient guidance (Eq. 5): at every Euler
+        step the reward's gradient, taken at the step's estimate of the final chunk
+        (x + (1 - t) v), is added to the velocity, ``refine`` times per step."""
+        torch, sf, inner = self.torch, self.sf, self.inner
+        device = inner.device
+        head = cv2.resize(head_rgb, (sf.HEAD_HW[1], sf.HEAD_HW[0]), interpolation=cv2.INTER_AREA)
+        head = sf.draw_bbox(head, np.asarray(bbox_1280, np.float32))
+        wrist = cv2.resize(wrist_rgb, (sf.WRIST_HW[1], sf.WRIST_HW[0]), interpolation=cv2.INTER_AREA)
+        t = lambda x: torch.from_numpy(np.ascontiguousarray(x)).to(device)
+        # The reward (a chain of small 3x3 products) runs on the CPU: 2.4 ms per
+        # gradient there against 5.5 ms on the GPU.
+        lo = torch.as_tensor(inner.an.lo, dtype=torch.float64)
+        span = torch.as_tensor(np.maximum(inner.an.hi - inner.an.lo, 1e-6), dtype=torch.float64)
+        model = inner.model
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            mem = model.encode(
+                t(head).permute(2, 0, 1)[None],
+                t(wrist).permute(2, 0, 1)[None],
+                t(inner.sn.norm(np.asarray(state16, np.float32)))[None],
+                t(sf.bbox_features(np.asarray(bbox_1280, np.float32)))[None],
+            ).float()
+        x = torch.randn(1, sf.HORIZON, sf.ACT_DIM, device=device)
+        steps = self.steps
+        for k in range(steps):
+            time_k = torch.full((1,), k / steps, device=device)
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                v = model.velocity(mem, x, time_k).float()
+            for _ in range(max(1, refine)):
+                end = (x + (1 - k / steps) * v).detach().cpu().double().requires_grad_(True)
+                actions = (end + 1) / 2 * span + lo
+                (grad,) = torch.autograd.grad(reward(actions), end)
+                v = v + guidance * grad.to(device=device, dtype=torch.float32)
+            x = x + v / steps
+        torch.cuda.synchronize()
+        return inner.an.unnorm(x[0].cpu().numpy()).astype(np.float64)
 
     def model_view(self, head_rgb: np.ndarray, wrist_rgb: np.ndarray, bbox_1280: np.ndarray) -> np.ndarray:
         """What the network sees (head with the bbox drawn over wrist), as BGR for JPEG."""

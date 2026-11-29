@@ -57,6 +57,7 @@ from dora_openarm_policy.controller import (
     ControllerParams,
 )
 from dora_openarm_policy.diagnostics import StallMonitor
+from dora_openarm_policy.lift import LiftParams, LiftPlan, PressDetector, lift_reward
 from dora_openarm_policy.model import BBOX_REF, decode_image
 
 QPOS_TYPE = pa.struct({"qpos": pa.list_(pa.float32())})
@@ -136,6 +137,19 @@ class PolicyNode:
         self.state_extra: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self.diag: dict[str, dict] = {}
         self._diag_t = 0.0
+        # Lifting the left arm off the patch once the right holds it (lift.py, VLS).
+        self.lift_params = LiftParams(
+            height_m=args.lift_height, duration_s=args.lift_duration, guidance=args.lift_guidance
+        )
+        self.lift_auto = args.lift_auto
+        self.press = PressDetector(self.lift_params)
+        self.fk = None  # ArmFK, made with the small flow policy
+        self.lift_plan: LiftPlan | None = None
+        self.lift_run: int | None = None  # the run that already lifted once
+        self.lift_last: dict | None = None
+        self.wrists: dict[str, np.ndarray] | None = None
+        self._wrists_t = 0.0
+        self._replan_now = threading.Event()
         self.policy = None
         self.policy_error: str | None = None
         self.policy_info: dict[str, Any] = {}
@@ -173,6 +187,12 @@ class PolicyNode:
 
                 checkpoint = self.args.checkpoint
                 policy = Policy(Path(checkpoint), Path(self.args.small_flow), steps=self.args.flow_steps)
+                try:
+                    from dora_openarm_policy.lift import ArmFK
+
+                    self.fk = ArmFK()
+                except Exception as error:  # noqa: BLE001 - lifting off; the policy runs as before
+                    self.log(f"left-arm lift off: no forward kinematics ({type(error).__name__}: {error})")
             warm = policy.warm_up()
             self.policy_info = {
                 "name": "MolmoAct2" if self.args.policy == "molmoact2" else "small flow",
@@ -219,7 +239,9 @@ class PolicyNode:
                 continue
             now = time.monotonic()
             mode, run_id = self.ctl.mode, self.ctl.run_id
-            due = mode == RUNNING and (run_id != last_run or now - last_obs >= self.replan_s)
+            due = mode == RUNNING and (
+                run_id != last_run or now - last_obs >= self.replan_s or self._replan_now.is_set()
+            )
             test = not due and self._test.is_set()
             if not due and not test:
                 if now - last_preview > 0.5:
@@ -240,7 +262,10 @@ class PolicyNode:
                 head = decode_image(head_cam.data, head_cam.encoding, head_cam.width, head_cam.height)
                 wrist = decode_image(wrist_cam.data, wrist_cam.encoding, wrist_cam.width, wrist_cam.height)
                 bbox_px = self._bbox_px(bbox)
-                chunk = self.policy.predict(head, wrist, state16, bbox_px, seed=self.args.seed)
+                if due:
+                    self._replan_now.clear()
+                steer = self._lift_steering(t_obs) if due else {}
+                chunk = self.policy.predict(head, wrist, state16, bbox_px, seed=self.args.seed, **steer)
             except Exception as error:  # noqa: BLE001 - reported, and the policy stops
                 traceback.print_exc()
                 self._test.clear()
@@ -353,6 +378,7 @@ class PolicyNode:
         names = value.type.names if pa.types.is_struct(value.type) else []
         if "qvel" in names and "qtorque" in names:
             self.state_extra[side] = (values(value, "qvel")[:8].copy(), values(value, "qtorque")[:8].copy())
+        self._watch_press(now)
         faults = motor_faults(value)
         if faults != self.motor_faults.get(side, []):
             if faults:
@@ -454,11 +480,85 @@ class PolicyNode:
             # The terminal/log only, not the UI's log list (once a second would flood it).
             self._print("[dora-openarm-policy] stall check  " + "  |  ".join(parts))
 
+    # -- lifting the left arm off the patch (lift.py) ---------------------------
+
+    def _watch_press(self, now: float) -> None:
+        """At up to 50 Hz while running: wrist positions, the press detector, and the
+        end of a lift (whose result is logged)."""
+        if self.fk is None or now - self._wrists_t < 0.02:
+            return
+        with self.lock:
+            right, left = self.state.get("right"), self.state.get("left")
+        if right is None or left is None:
+            return
+        self._wrists_t = now
+        self.wrists = self.fk.wrists(np.concatenate([right[0][:8], left[0][:8]]))
+        plan = self.lift_plan
+        if plan is not None and now > plan.t0 + plan.params.duration_s + 0.3:
+            rise = float(self.wrists["left"][2] - plan.start[2])
+            drift = float(np.hypot(*(self.wrists["left"][:2] - plan.start[:2])))
+            self.lift_last = {"rise_cm": round(rise * 100, 1), "drift_cm": round(drift * 100, 1)}
+            self.log(
+                f"left-arm lift done: the wrist rose {rise * 100:+.1f} cm "
+                f"(target {plan.params.height_m * 100:.0f}), {drift * 100:.1f} cm sideways"
+            )
+            self.lift_plan = None
+        if self.ctl.mode != RUNNING:
+            return
+        pressed = self.press.update(now, self.wrists["right"], self.wrists["left"])
+        if (
+            pressed
+            and self.lift_auto
+            and self.lift_plan is None
+            and self.lift_run != self.ctl.run_id
+            and self.ctl.chunk_age_s(now) is not None
+            and now - self._run_started > 2.0
+        ):
+            d = self.press.last
+            self._start_lift(
+                now,
+                f"the right hand holds the patch ({-d['dz'] * 100:.0f} cm below, {d['dxy'] * 100:.0f} cm apart, both still)",
+            )
+
+    def _start_lift(self, now: float, why: str) -> None:
+        if self.fk is None or self.args.policy != "small_flow":
+            self.log(
+                "left-arm lift: needs the small flow policy (MolmoAct2's sampler cannot be steered here)"
+            )
+            return
+        if self.ctl.mode != RUNNING or self.wrists is None:
+            self.log("left-arm lift: only while the policy runs")
+            return
+        p = self.lift_params
+        self.lift_plan = LiftPlan(now, self.wrists["left"].copy(), p)
+        self.lift_run = self.ctl.run_id
+        self._replan_now.set()
+        self.log(f"left-arm lift: {why}; steering it up {p.height_m * 100:.0f} cm over {p.duration_s:g} s")
+
+    def _lift_steering(self, t_obs: float) -> dict:
+        """predict() arguments that steer this chunk, if its steps fall in a lift."""
+        plan = self.lift_plan
+        if plan is None or self.fk is None:
+            return {}
+        step_s = 1.0 / (30.0 * max(self.ctl.speed, 0.05))
+        weights, targets = plan.step_targets(t_obs, 30, step_s)
+        if weights.sum() == 0:
+            return {}
+        p = plan.params
+        return {
+            "reward": lift_reward(self.fk, weights, targets, p.xy_weight),
+            "guidance": p.guidance,
+            "refine": p.refine,
+        }
+
     def _mode_changed(self) -> None:
         self.log(f"mode: {self.ctl.mode}")
         if self.ctl.mode == RUNNING:
             self.stall.reset()
             self.diag = {}
+            self.press.reset()
+        else:
+            self.lift_plan = None
         self._mode_seen = self.ctl.mode
         if self.ctl.mode == STOPPED:
             self._snapshot_due = (time.monotonic() + SNAPSHOT_SETTLE_S, "動作完了後")
@@ -484,6 +584,10 @@ class PolicyNode:
                 kind, payload = self.shared.requests.get_nowait()
             except queue.Empty:
                 return
+            if kind == "lift_auto":
+                self.lift_auto = bool(payload)
+                self.log(f"left-arm lift on press: {'on' if self.lift_auto else 'off'}")
+                continue
             if kind == "vad_stats":
                 self._on_vad_stats(payload, now)
                 continue
@@ -532,6 +636,8 @@ class PolicyNode:
                     self._mode_changed()
                 else:
                     self.log("easing back to the clutch's pose, then the intro again")
+            elif payload == "lift":
+                self._start_lift(now, "asked from the UI")
             elif payload == "snapshot":
                 self._take_snapshot("手動")
             elif payload == "test":
@@ -667,6 +773,18 @@ class PolicyNode:
             "execute_steps": self.args.execute_steps,
             "speed": self.ctl.speed,
             "diag": self.diag if self.ctl.mode == RUNNING else {},
+            "lift": {
+                "available": self.fk is not None and self.args.policy == "small_flow",
+                "auto": self.lift_auto,
+                "active": self.lift_plan is not None,
+                "done_this_run": self.lift_run == self.ctl.run_id,
+                "last": self.lift_last,
+                "press": {
+                    k: (round(v, 3) if isinstance(v, float) else v) for k, v in self.press.last.items()
+                },
+                "height_cm": round(self.lift_params.height_m * 100),
+                "duration_s": self.lift_params.duration_s,
+            },
             "chunk_left_s": round(self.ctl.chunk_left_s(now), 2),
             "can_start": self._why_not_start(now),
             "snapshot": self.snapshot,
@@ -754,6 +872,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=float(env("POLICY_SPEED") or 0) or None,
         help="playback speed of the chunks, 0.05..1 (default 1, MolmoAct2 0.5); the UI's slider "
         "changes it while running",
+    )
+    p.add_argument(
+        "--lift-auto",
+        default=(env("LIFT_AUTO") or "on").strip().lower() not in ("off", "0", "false", "no"),
+        type=lambda s: str(s).strip().lower() not in ("off", "0", "false", "no"),
+        help="lift the left arm off the patch once the right hand holds it (on/off)",
+    )
+    p.add_argument("--lift-height", type=float, default=float(env("LIFT_HEIGHT") or 0.10), help="metres")
+    p.add_argument("--lift-duration", type=float, default=float(env("LIFT_DURATION") or 1.0), help="seconds")
+    p.add_argument(
+        "--lift-guidance",
+        type=float,
+        default=float(env("LIFT_GUIDANCE") or 0.1),
+        help="VLS guidance strength (0.1 lifts ~9 of 10 cm in the recorded tests)",
     )
     p.add_argument(
         "--seed",

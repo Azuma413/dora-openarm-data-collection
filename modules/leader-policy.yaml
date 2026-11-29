@@ -114,6 +114,12 @@ nodes:
       # Playback speed of the chunks, 0.05..1 (empty: 1, MolmoAct2 0.5). The UI's
       # slider changes it while running.
       POLICY_SPEED: "${POLICY_SPEED:-}"
+      # Lift the left arm off the patch once the right hand holds it (lift.py,
+      # VLS guidance of the small flow policy): on/off, metres, seconds, strength.
+      LIFT_AUTO: "${LIFT_AUTO:-on}"
+      LIFT_HEIGHT: "${LIFT_HEIGHT:-0.10}"
+      LIFT_DURATION: "${LIFT_DURATION:-1.0}"
+      LIFT_GUIDANCE: "${LIFT_GUIDANCE:-0.1}"
       # rad/s for the joint that moves most when easing back to the clutch.
       RETURN_SPEED: "${RETURN_SPEED:-0.3}"
       POLICY_UI_PORT: "${POLICY_UI_PORT:-8010}"

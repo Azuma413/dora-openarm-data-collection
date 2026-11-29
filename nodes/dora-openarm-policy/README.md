@@ -121,6 +121,42 @@ give overlapping boxes). The
 dataset can also be a training view with a `target_bbox` column. Rename the
 presets to body parts after looking at the preview.
 
+## Lifting the left arm off the patch (VLS)
+
+The policy often stalls where the patch is to be released. In the
+demonstrations that moment looks the same every time (69 of 69 episodes): the
+left gripper holds the patch on the back, the right hand presses it, stopping
+~12 cm below the left wrist and ~5 cm to the side, and with both hands still
+for ~1.3 s the left wrist rises 2-3 cm and pulls away.
+
+`lift.py` detects that moment while the small flow policy runs: both wrists
+still for 0.5 s, the right one 7-18 cm below the left and within 15 cm of it
+horizontally (positions from the MJCF's forward kinematics of the measured
+joints). It then steers the policy for 1 s the way VLS (docs/vls.pdf, Eq. 5)
+steers a frozen flow policy: at every denoising step the gradient of a reward
+over the action chunk is added to the flow's velocity, 4 times per step. The
+reward is minus the squared distance of the left wrist, through a
+differentiable (torch) forward kinematics of the chunk's joints, from a target
+rising 10 cm straight up from where it was over that second. Nothing is
+retrained, and the right arm is not in the reward.
+
+Offline on 8 recorded press moments the unguided policy lifts the left wrist
+1.0 cm in that second; guided (strength 0.1, 4 refinements) 8.7 cm of the
+9.7 cm the window's last step asks for, 1.1 cm sideways, the right arm's joints
+changed by 0.014 rad. Inference takes ~0.16 s instead of ~0.03 s while guided.
+At strength 0.3 the right arm starts to change and the wrist drifts sideways
+(5.6 cm). The node logs the measured rise after each lift.
+
+It lifts once per Start. The UI has a toggle for the automatic trigger and a
+button to lift now. MolmoAct2 cannot be steered this way here: its sampler is
+inside the release code.
+
+| Variable | Default | |
+|---|---|---|
+| `LIFT_AUTO` | on | lift when the right hand holds the patch |
+| `LIFT_HEIGHT` / `LIFT_DURATION` | 0.10 m / 1.0 s | |
+| `LIFT_GUIDANCE` | 0.1 | guidance strength |
+
 ## MolmoAct2
 
 `POLICY=molmoact2` (in the environment or `.env`) runs the fine-tuned MolmoAct2

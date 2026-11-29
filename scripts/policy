@@ -5,9 +5,12 @@
 #   POLICY_CHECKPOINT=training/small_flow/runs/x/latest.pt scripts/policy
 #   EXECUTE_STEPS=15 scripts/policy                  # re-plan every 0.5 s
 #
+# Drag the bbox yourself in the browser; scripts/voice is the same with the voice
+# dialogue choosing it. Checks the robot first (scripts/lib/preflight.sh) and
+# opens http://localhost:8010/ once it answers (NO_BROWSER=1: don't).
+# http://localhost:8000/ is the data collection UI (arm start/stop, recording).
 # The arms move as soon as it starts (the UI starts them) and the left arm runs
-# its intro. Open http://localhost:8010/ for the policy, http://localhost:8000/
-# for the data collection UI (arm start/stop, recording). Ctrl+C stops.
+# its intro. Ctrl+C stops.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -18,22 +21,22 @@ if [ ! -x .venv-policy/bin/dora-openarm-policy ]; then
   exit 1
 fi
 
-run='. .venv/bin/activate && exec scripts/dora-envsubst run dataflow.yaml --uv'
-# Its own process group, so that Ctrl+C reaches dora through sg as well.
-if id -nG | grep -qw zed || [ ! -d /usr/local/zed ]; then
-  setsid sh -c "$run" &
-else
-  setsid sg zed -c "$run" &
-fi
-dora=$!
+. scripts/lib/preflight.sh
+preflight_robot
+start_dataflow
 
-stop() {
-  kill -INT -- "-$dora" 2>/dev/null || true
-}
-trap stop INT TERM
+port="${POLICY_UI_PORT:-8010}"
+echo "The arms start moving now. Policy UI: http://localhost:$port/  Enter here = 湿布を受け取った. Ctrl+C stops."
+(
+  for _ in $(seq 1 120); do
+    kill -0 "$dora" 2>/dev/null || exit 0
+    if curl -s -m 1 -o /dev/null "http://localhost:$port/status"; then
+      [ -n "${NO_BROWSER:-}" ] || xdg-open "http://localhost:$port/" >/dev/null 2>&1 || true
+      exit 0
+    fi
+    sleep 1
+  done
+) &
 
-echo "The arms start moving now. Policy UI: http://localhost:${POLICY_UI_PORT:-8010}/  Ctrl+C stops."
-# wait returns when a signal arrives; keep waiting until dora has stopped.
-while kill -0 "$dora" 2>/dev/null; do
-  wait "$dora" || true
-done
+forward_enter_to_policy "$port"
+wait_for_dataflow

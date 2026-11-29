@@ -9,6 +9,7 @@ requires-python = ">=3.11"
 # them into .venv-policy first. Not part of the data collection environment.
 dependencies = [
   "dora-rs >= 0.5.0, <= 1.0.1",
+  "mujoco >= 3.6",
   "numpy >= 2.0",
   "openai >= 1.66",
   "opencv-python-headless",

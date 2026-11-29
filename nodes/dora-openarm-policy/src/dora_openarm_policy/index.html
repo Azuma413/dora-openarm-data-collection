@@ -91,6 +91,7 @@
         <button id="mic">🎤 音声オン</button>
         <span id="vstate">オフ</span>
       </div>
+      <div id="voicehint" class="why" style="display:none">画面のどこかを一度クリックすると、音声の聞き取りと返事の再生が始まります。</div>
       <div class="small" id="vnums" style="font-family: ui-monospace, monospace; margin-top: 6px">
 
       </div>
@@ -112,6 +113,8 @@
         <input type="range" id="speed" min="10" max="100" step="5" value="100"></div>
       <button id="proceed">湿布を受け取った（グリッパーを閉じて戻す）</button>
       <button id="reset">初期姿勢に戻して初期動作をやり直す</button>
+      <button id="lift">左腕を持ち上げる（湿布を離す）</button>
+      <label class="small" style="display:block;margin:-2px 0 10px"><input type="checkbox" id="liftauto" checked> 右腕が湿布を押さえたら、自動で左腕を持ち上げる</label>
       <button id="test">試し推論（腕は動かさない）</button>
       <button id="clear">bbox を消す</button>
     </div>
@@ -151,6 +154,8 @@ $("start").onclick = () => act("start");
 $("proceed").onclick = () => act("proceed");
 $("reset").onclick = () => { if (confirm("両腕を初期姿勢に戻し、左腕の初期動作をやり直します。")) act("reset"); };
 $("test").onclick = () => act("test");
+$("lift").onclick = () => act("lift");
+$("liftauto").onchange = () => post("/lift_auto", { auto: $("liftauto").checked });
 $("clear").onclick = () => post("/bbox", { bbox: null });
 let speedTouched = 0;
 $("speed").oninput = () => { $("speedval").textContent = $("speed").value; speedTouched = performance.now(); };
@@ -262,6 +267,10 @@ function render() {
   }
   $("proceed").disabled = !(m === "passthrough" && status.clutch && status.clutch.left === "waiting");
   $("reset").disabled = m === "returning";
+  const lift = status.lift || {};
+  $("lift").disabled = !(m === "running" && lift.available && !lift.active);
+  $("lift").textContent = lift.active ? "左腕を持ち上げ中…" : `左腕を持ち上げる（${lift.duration_s || 1} 秒で ${lift.height_cm || 10} cm、湿布を離す）`;
+  if (lift.auto !== undefined && document.activeElement !== $("liftauto")) $("liftauto").checked = lift.auto;
   const inf = status.inference || {}, p = status.policy || {}, cams = status.camera_age_s || {};
   const g = status.gate || {}, c = status.clutch || {};
   let html = "";
@@ -288,6 +297,14 @@ function render() {
       `目標 ${d.target_speed.toFixed(2)} rad/s・腕 ${d.arm_speed.toFixed(2)} rad/s<br>` +
       `指令と実測の差 ${d.tracking.toFixed(3)} rad（J${d.tracking_joint}）・ゲートの遅れ ${d.gate_lag.toFixed(3)} rad<br>` +
       `トルク ${d.torque.toFixed(1)} Nm（J${d.torque_joint}）${v}`, d.verdict ? "mid" : "");
+  }
+  if (status.lift) {
+    const l = status.lift, pr = l.press || {};
+    let txt = !l.available ? "使えません（small flow のときだけ）" : l.active ? "<b>持ち上げ中（VLS 誘導）</b>"
+      : l.done_this_run ? "この動作では実行済み" : l.auto ? "右腕が押さえるのを待っています" : "自動はオフ";
+    if (pr.dz !== undefined && m === "running") txt += `<br>右手は左手の ${(-pr.dz * 100).toFixed(0)} cm 下・水平 ${(pr.dxy * 100).toFixed(0)} cm・${pr.still ? "両手静止" : "動いている"}`;
+    if (l.last) txt += `<br>前回: ${l.last.rise_cm >= 0 ? "+" : ""}${l.last.rise_cm} cm 上昇、横ずれ ${l.last.drift_cm} cm`;
+    html += row("左腕の持ち上げ", txt, l.active ? "ok" : "");
   }
   html += row("再計画", `${status.execute_steps} ステップごと（${(status.execute_steps / 30 * 1000).toFixed(0)} ms）`);
   $("status").innerHTML = html;
@@ -358,6 +375,14 @@ async function micOn() {
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
     });
     const actx = new AudioContext();
+    if (actx.state !== "running") {
+      // Opened by scripts/voice before any click: the browser keeps audio
+      // suspended until the page is touched once. Any click starts it.
+      $("voicehint").style.display = "block";
+      const resume = () => { actx.resume(); $("voicehint").style.display = "none"; };
+      document.addEventListener("pointerdown", resume, { once: true });
+      document.addEventListener("keydown", resume, { once: true });
+    }
     const src = actx.createMediaStreamSource(stream);
     // Channel 0: the voice as recorded; channel 1: band-limited, for detection
     // (motor hum and hiss count less).
@@ -530,6 +555,8 @@ setInterval(() => {
 
 poll();
 refreshView();
+// scripts/voice opens the page with ?voice=1: listen from the start.
+if (new URLSearchParams(location.search).has("voice")) micOn();
 </script>
 </body>
 </html>
