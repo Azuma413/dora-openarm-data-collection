@@ -114,7 +114,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=4,5 .venv/bin/torchrun --stand
 - `policy_config.json`：正規化の統計量と言語指示
 - `tokenizer/`
 
-実機 PC には、このフォルダと `common.py`、`model.py`、`data.py`、`policy.py` をコピーしてください。LeRobot 0.7.0 の環境が必要です。
+実機では `nodes/dora-openarm-policy` の `POLICY=pi05` から使います（このディレクトリのコードをパス指定で読み込みます）。checkpoint のフォルダを実機 PC の同じパスにコピーしてください。LeRobot 0.7.0 の環境は `scripts/policy-setup` が作ります。
 
 ```python
 from policy import OpenArmPI05
@@ -134,10 +134,11 @@ chunk = pol.predict(t, head_left_rgb, wrist_right_rgb, joint_state, bbox_xyxy_12
 
   | precision | GPU メモリ（ピーク） | 推論 1 回（H200、flow 10 ステップ） | 学習時の評価との差 |
   | --- | --- | --- | --- |
-  | `"bf16"`（既定） | 9.1GB | 177 ms | 最大 0.013 rad |
+  | `"bf16"`（既定） | 9.1GB | 177 ms | 最大 0.005 rad |
   | `"fp32"` | 20.1GB | 174 ms | 0（一致を確認） |
 
-  - bf16 の差 0.013 rad は、ノイズを変えたときの出力のばらつき（0.5〜1.2 rad）より 2 桁小さい値です。
+  - bf16 の差 0.005 rad は、ノイズを変えたときの出力のばらつき（0.5〜1.2 rad）より 2 桁小さい値です。
+  - 読み込みにかかる時間は、bf16 で約 12 秒、fp32 で約 5 秒です（ランダム初期化を省略）。
   - RoPE の周波数は、どちらの精度でも fp32 のままにしています。
 - 入力画像の縦横比が記録時と違う場合（例：ステレオの左右連結画像）はエラーにします。
 
@@ -150,5 +151,5 @@ chunk = pol.predict(t, head_left_rgb, wrist_right_rgb, joint_state, bbox_xyxy_12
 | `data.py` | 学習サンプルの生成（切り詰め後の時系列、マスク、プロンプト） |
 | `model.py` | pi0.5 へのメモリートークンと bbox トークンの追加 |
 | `train.py` | 学習ループ |
-| `policy.py` | 実機推論のラッパー |
+| `policy.py` | 実機推論のラッパー（`predict`、VLS 誘導付きの `predict_steered`） |
 | `test_memory.py` | Proprio メモリーと履歴サンプラーのテスト（CPU） |

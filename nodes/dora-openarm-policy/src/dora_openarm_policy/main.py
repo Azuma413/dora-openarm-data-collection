@@ -1,4 +1,4 @@
-"""Dora node ``dora-openarm-policy``: the small flow policy between the IK and the gate.
+"""Dora node ``dora-openarm-policy``: a learned policy between the IK and the gate.
 
 It sits where the gate's ``position_*`` inputs are. Until the operator starts the
 policy it forwards the IK's output unchanged, so the clutch runs the left arm's
@@ -67,6 +67,9 @@ CAMERAS = {"camera_head_left": "head_left", "camera_wrist_right": "wrist_right"}
 INTRO_STATES = frozenset({"setup", "waiting"})
 # How long after the intro ends or the arms stop head_left is frozen for the UI.
 SNAPSHOT_SETTLE_S = 0.5
+
+
+POLICY_NAMES = {"small_flow": "small flow", "molmoact2": "MolmoAct2", "pi05": "pi0.5"}
 
 
 def qpos_array(q: np.ndarray) -> pa.Array:
@@ -182,20 +185,29 @@ class PolicyNode:
                 policy = MolmoAct2Runner(
                     Path(checkpoint), Path(self.args.molmoact2_experiments), steps=self.args.flow_steps
                 )
+            elif self.args.policy == "pi05":
+                from dora_openarm_policy.model import Pi05Runner
+
+                checkpoint = self.args.pi05_checkpoint
+                policy = Pi05Runner(
+                    Path(checkpoint),
+                    Path(self.args.pi05_dir),
+                    steps=self.args.flow_steps,
+                    precision=self.args.pi05_precision,
+                    history_rate_hz=self.args.history_rate,
+                )
+                self._make_fk()
             else:
                 from dora_openarm_policy.model import Policy
 
                 checkpoint = self.args.checkpoint
                 policy = Policy(Path(checkpoint), Path(self.args.small_flow), steps=self.args.flow_steps)
-                try:
-                    from dora_openarm_policy.lift import ArmFK
-
-                    self.fk = ArmFK()
-                except Exception as error:  # noqa: BLE001 - lifting off; the policy runs as before
-                    self.log(f"left-arm lift off: no forward kinematics ({type(error).__name__}: {error})")
+                self._make_fk()
             warm = policy.warm_up()
+            if getattr(policy, "uses_history", False):
+                policy.reset_history()  # the warm-up's states are not the robot's
             self.policy_info = {
-                "name": "MolmoAct2" if self.args.policy == "molmoact2" else "small flow",
+                "name": POLICY_NAMES[self.args.policy],
                 "checkpoint": str(checkpoint),
                 "trained_steps": policy.step_trained,
                 "horizon": policy.horizon,
@@ -211,6 +223,14 @@ class PolicyNode:
             self.policy_error = f"{type(error).__name__}: {error}"
             self.log(f"policy failed to load: {self.policy_error}")
             traceback.print_exc()
+
+    def _make_fk(self) -> None:
+        try:
+            from dora_openarm_policy.lift import ArmFK
+
+            self.fk = ArmFK()
+        except Exception as error:  # noqa: BLE001 - lifting off; the policy runs as before
+            self.log(f"left-arm lift off: no forward kinematics ({type(error).__name__}: {error})")
 
     def _bbox_px(self, bbox: list[float]) -> np.ndarray:
         return np.array(
@@ -265,6 +285,8 @@ class PolicyNode:
                 if due:
                     self._replan_now.clear()
                 steer = self._lift_steering(t_obs) if due else {}
+                if getattr(self.policy, "uses_history", False):
+                    steer["t_obs"] = t_obs
                 chunk = self.policy.predict(head, wrist, state16, bbox_px, seed=self.args.seed, **steer)
             except Exception as error:  # noqa: BLE001 - reported, and the policy stops
                 traceback.print_exc()
@@ -375,6 +397,12 @@ class PolicyNode:
             return
         with self.lock:
             self.state[side] = (q[:8].copy(), now)
+            other = self.state.get("left" if side == "right" else "right")
+        policy = self.policy
+        if other is not None and getattr(policy, "uses_history", False):
+            # pi0.5's proprio memory: every measured state, right 8 then left 8, when it arrived.
+            right, left = (q[:8], other[0]) if side == "right" else (other[0], q[:8])
+            policy.observe_state(now, np.concatenate([right, left]))
         names = value.type.names if pa.types.is_struct(value.type) else []
         if "qvel" in names and "qtorque" in names:
             self.state_extra[side] = (values(value, "qvel")[:8].copy(), values(value, "qtorque")[:8].copy())
@@ -521,9 +549,9 @@ class PolicyNode:
             )
 
     def _start_lift(self, now: float, why: str) -> None:
-        if self.fk is None or self.args.policy != "small_flow":
+        if self.fk is None or not getattr(self.policy, "supports_steering", self.args.policy == "small_flow"):
             self.log(
-                "left-arm lift: needs the small flow policy (MolmoAct2's sampler cannot be steered here)"
+                "left-arm lift: needs the small flow or pi0.5 policy (MolmoAct2's sampler cannot be steered here)"
             )
             return
         if self.ctl.mode != RUNNING or self.wrists is None:
@@ -553,6 +581,14 @@ class PolicyNode:
 
     def _mode_changed(self) -> None:
         self.log(f"mode: {self.ctl.mode}")
+        if (
+            self.ctl.mode == RUNNING
+            and self._mode_seen == PASSTHROUGH
+            and getattr(self.policy, "uses_history", False)
+        ):
+            # A new episode (Start after the intro): the memory starts empty, as at frame 0 of
+            # a recorded episode. Stop -> Start within the episode keeps it.
+            self.policy.reset_history()
         if self.ctl.mode == RUNNING:
             self.stall.reset()
             self.diag = {}
@@ -821,9 +857,32 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dora-openarm-policy", description=__doc__.split("\n\n")[0])
     p.add_argument(
         "--policy",
-        choices=["small_flow", "molmoact2"],
+        choices=["small_flow", "molmoact2", "pi05"],
         default=env("POLICY") or "small_flow",
-        help="small_flow (training/small_flow) or molmoact2 (training/molmoact2, a merged checkpoint)",
+        help="small_flow (training/small_flow), molmoact2 (training/molmoact2, a merged checkpoint) "
+        "or pi05 (training/pi05, a stepN/ folder)",
+    )
+    p.add_argument(
+        "--pi05-checkpoint",
+        default=env("PI05_CHECKPOINT") or "training/pi05/runs/pi05_bbox_mem/step20000",
+        help="a training/pi05 checkpoint folder (model.safetensors, config.json, policy_config.json, tokenizer/)",
+    )
+    p.add_argument(
+        "--pi05-dir",
+        default=env("PI05_DIR") or "training/pi05",
+        help="the pi0.5 training code whose model, preprocessing and proprio memory are used",
+    )
+    p.add_argument(
+        "--pi05-precision",
+        choices=["bf16", "fp32"],
+        default=env("PI05_PRECISION") or "bf16",
+        help="bf16: ~9 GB of VRAM; fp32: ~20 GB, numerically the training-time evaluation",
+    )
+    p.add_argument(
+        "--history-rate",
+        type=float,
+        default=float(env("PI05_HISTORY_HZ") or 10.0),
+        help="pi0.5 proprio memory: interval of its 10 past states, 5..15 Hz (trained range)",
     )
     p.add_argument(
         "--molmoact2-checkpoint",

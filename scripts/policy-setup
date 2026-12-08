@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # Make .venv-policy: CUDA torch plus the policy node, for LEADER=policy.
 #
-#   scripts/policy-setup              # small flow and MolmoAct2, CUDA 12.8 wheels
+#   scripts/policy-setup                    # small flow and pi0.5, CUDA 12.8 wheels
+#   WITH_MOLMOACT2=1 scripts/policy-setup   # small flow and MolmoAct2 instead of pi0.5
 #   TORCH_INDEX=https://download.pytorch.org/whl/cu126 scripts/policy-setup
 #
 # Kept apart from .venv (the data collection environment), which has no torch.
+#
+# pi0.5 (training/pi05) runs on LeRobot 0.7.0, the version it was trained with.
 # MolmoAct2 runs from the release code in lib/molmoact2/experiments (a git
-# submodule): its own package plus its vendored LeRobot, installed without
-# LeRobot's dependencies (pynput -> evdev needs kernel headers), as
-# training/molmoact2/setup_env.sh does.
+# submodule) with its own vendored LeRobot 0.5 (draccus 0.10, torch < 2.11), so
+# the two cannot share one environment: WITH_MOLMOACT2=1 installs MolmoAct2's
+# instead, as training/molmoact2/setup_env.sh does (without LeRobot's
+# dependencies: pynput -> evdev needs kernel headers), and POLICY=pi05 then
+# does not load.
 set -eu
 cd "$(dirname "$0")/.."
 index="${TORCH_INDEX:-https://download.pytorch.org/whl/cu128}"
@@ -20,17 +25,28 @@ pip() { uv pip install --python "$py" --index-strategy unsafe-best-match --extra
 pip "${torch_pins[@]}"
 pip "${torch_pins[@]}" "dora-rs==1.0.1" -e nodes/dora-openarm-policy pytest
 # Forward kinematics for the left-arm lift (lift.py): the same MJCF as the IK.
+git submodule update --init lib/openarm_mujoco
 pip "${torch_pins[@]}" "mujoco>=3.6" -e lib/openarm_mujoco
 
-git submodule update --init lib/molmoact2
-experiments=lib/molmoact2/experiments
-pip "${torch_pins[@]}" -e "$experiments" torchmetrics safetensors msgspec
-uv pip install --python "$py" --no-deps -e "$experiments/lerobot"
-pip "${torch_pins[@]}" "draccus==0.10.0" "diffusers>=0.27.2,<0.36.0" "huggingface-hub>=1.0.0,<2.0.0" \
-  "accelerate>=1.10.0,<2.0.0" "datasets>=4.0.0,<5.0.0" "einops>=0.8.0,<0.9.0" "jsonlines>=4.0.0,<5.0.0" \
-  "gymnasium>=1.1.1,<2.0.0" "deepdiff>=7.0.1,<9.0.0" "termcolor>=2.4.0,<4.0.0" \
-  "imageio[ffmpeg]>=2.34.0,<3.0.0" "pyserial>=3.5,<4.0" pandas scipy "omegaconf>=2.3,<2.4"
+if [ -n "${WITH_MOLMOACT2:-}" ]; then
+  git submodule update --init lib/molmoact2
+  experiments=lib/molmoact2/experiments
+  pip "${torch_pins[@]}" -e "$experiments" torchmetrics safetensors msgspec
+  uv pip install --python "$py" --no-deps -e "$experiments/lerobot"
+  pip "${torch_pins[@]}" "draccus==0.10.0" "diffusers>=0.27.2,<0.36.0" "huggingface-hub>=1.0.0,<2.0.0" \
+    "accelerate>=1.10.0,<2.0.0" "datasets>=4.0.0,<5.0.0" "einops>=0.8.0,<0.9.0" "jsonlines>=4.0.0,<5.0.0" \
+    "gymnasium>=1.1.1,<2.0.0" "deepdiff>=7.0.1,<9.0.0" "termcolor>=2.4.0,<4.0.0" \
+    "imageio[ffmpeg]>=2.34.0,<3.0.0" "pyserial>=3.5,<4.0" pandas scipy "omegaconf>=2.3,<2.4"
+else
+  # pi0.5: LeRobot's pi extra (transformers, sentencepiece, scipy), as training/pi05 used.
+  pip "${torch_pins[@]}" "lerobot[pi]==0.7.0" safetensors
+fi
 
 "$py" -c "import torch; print('torch', torch.__version__, 'CUDA', torch.cuda.is_available())"
-"$py" -c "import sys; sys.path[:0] = ['$experiments', '$experiments/lerobot/src']; \
+if [ -n "${WITH_MOLMOACT2:-}" ]; then
+  "$py" -c "import sys; sys.path[:0] = ['$experiments', '$experiments/lerobot/src']; \
 import lerobot.policies.molmoact2.modeling_molmoact2; print('MolmoAct2 importable')"
+else
+  "$py" -c "import sys; sys.path.insert(0, 'training/pi05'); import policy, lerobot; \
+print('pi0.5 importable (lerobot', lerobot.__version__ + ')')"
+fi

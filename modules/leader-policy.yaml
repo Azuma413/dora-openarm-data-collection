@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-# LEADER=policy: the small flow policy (training/small_flow) drives both arms,
+# LEADER=policy: a learned policy (small flow, pi0.5 or MolmoAct2) drives both arms,
 # conditioned on a bbox the operator drags on head_left in a browser
 # (http://localhost:8010). No headset. Run it with scripts/policy.
 #
@@ -97,11 +97,17 @@ nodes:
   - id: policy
     path: ../.venv-policy/bin/dora-openarm-policy
     env:
-      # small_flow or molmoact2. Empty here means: .env's, else small_flow.
+      # small_flow, pi05 or molmoact2. Empty here means: .env's, else small_flow.
       POLICY: "${POLICY:-}"
       POLICY_CHECKPOINT: "${POLICY_CHECKPOINT:-training/small_flow/runs/flow40k_v3/step20000.pt}"
       MOLMOACT2_CHECKPOINT: "${MOLMOACT2_CHECKPOINT:-}"
       SMALL_FLOW_PY: "${SMALL_FLOW_PY:-training/small_flow/small_flow.py}"
+      # pi0.5 (training/pi05): a stepN/ checkpoint folder, bf16 or fp32 weights, and the
+      # interval of its proprio memory (5..15 Hz). Empty: .env's, else the defaults.
+      PI05_CHECKPOINT: "${PI05_CHECKPOINT:-}"
+      PI05_DIR: "${PI05_DIR:-}"
+      PI05_PRECISION: "${PI05_PRECISION:-}"
+      PI05_HISTORY_HZ: "${PI05_HISTORY_HZ:-}"
       # Chunk steps (30 fps) run before the next chunk takes over (empty: 10 =
       # 0.33 s). This plus the inference time must stay under 30 steps.
       EXECUTE_STEPS: "${EXECUTE_STEPS:-}"
@@ -115,7 +121,7 @@ nodes:
       # slider changes it while running.
       POLICY_SPEED: "${POLICY_SPEED:-}"
       # Lift the left arm off the patch once the right hand holds it (lift.py,
-      # VLS guidance of the small flow policy): on/off, metres, seconds, strength.
+      # VLS guidance of the small flow or pi0.5 policy): on/off, metres, seconds, strength.
       LIFT_AUTO: "${LIFT_AUTO:-on}"
       LIFT_HEIGHT: "${LIFT_HEIGHT:-0.10}"
       LIFT_DURATION: "${LIFT_DURATION:-1.0}"

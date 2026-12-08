@@ -1,8 +1,10 @@
 # dora-openarm-policy
 
-Runs the small flow-matching policy (`training/small_flow`) on OpenArm, between
-the IK and the safety gate, with a browser UI to draw the target bbox on
-head_left. Used by `LEADER=policy` (`modules/leader-policy.yaml`).
+Runs a learned policy on OpenArm, between the IK and the safety gate, with a
+browser UI to draw the target bbox on head_left: the small flow-matching policy
+(`training/small_flow`, default), pi0.5 (`training/pi05`, `POLICY=pi05`) or
+MolmoAct2 (`POLICY=molmoact2`). Used by `LEADER=policy`
+(`modules/leader-policy.yaml`).
 
 ```
 clutch --target--> ik --position--> policy --position--> gate --cmd--> robot
@@ -13,7 +15,7 @@ clutch --target--> ik --position--> policy --position--> gate --cmd--> robot
 ## Setup and start
 
 ```bash
-scripts/policy-setup     # once: .venv-policy with CUDA torch (the main .venv has no torch)
+scripts/policy-setup     # once: .venv-policy with CUDA torch and LeRobot 0.7.0 (the main .venv has no torch)
 scripts/policy           # LEADER=policy ROBOT=pedestal-zed; the arms start moving
 ```
 
@@ -157,10 +159,49 @@ inside the release code.
 | `LIFT_HEIGHT` / `LIFT_DURATION` | 0.10 m / 1.0 s | |
 | `LIFT_GUIDANCE` | 0.1 | guidance strength |
 
+## pi0.5
+
+`POLICY=pi05` runs the pi0.5 policy trained in `training/pi05` (LeRobot pi0.5 with
+a bbox token and AIRoA-0's proprio memory; see `training/pi05/README.md`):
+
+```bash
+POLICY=pi05 scripts/policy
+# another checkpoint, or fp32 weights (~20 GB of VRAM instead of ~9 GB)
+POLICY=pi05 PI05_CHECKPOINT=training/pi05/runs/<run>/stepN PI05_PRECISION=fp32 scripts/policy
+```
+
+- The checkpoint is one folder, `training/pi05/runs/<run>/stepN/`:
+  `model.safetensors` (bf16 EMA weights, 8.3 GB), `config.json`,
+  `policy_config.json` (normalization, instruction) and `tokenizer/`. Copy it from
+  the training server to the same path; nothing is downloaded at start.
+- The model and all preprocessing come from `training/pi05` itself
+  (`policy.py`, imported by path like `small_flow.py`): head_left resized to
+  224x126 with the bbox drawn (green, 2 px), wrist_right to 224x140, both
+  letterboxed to 224x224; the prompt with the discretized state; the bbox token.
+- **Proprio memory.** Every measured state (right 8 then left 8, whenever either
+  arm's state arrives) goes into a 5 s buffer. Each inference takes its 10 past
+  states at `PI05_HISTORY_HZ` (10 Hz: the last 1 s), each the latest state
+  measured at or before its slot's time, with its true age, as in training. The
+  memory is emptied when Start is pressed after the intro (a new episode, like
+  frame 0 of a recorded one); Stop and Start again within the episode keep it.
+- The left-arm lift (VLS) works with pi0.5 as with the small flow policy: the
+  gradient guidance runs inside the same Euler schedule as LeRobot's sampler
+  (with zero guidance the chunk is bit-identical to it).
+- Defaults as for the small flow policy: re-plan every 10 steps, cross-fade
+  0.15 s, speed 1, the same starting noise for every chunk (`POLICY_SEED`).
+  Keep the speed at 1: the memory measures real time, and slower playback shows
+  it motion slower than it was trained on.
+- About 0.18 s per chunk on an H200 (bf16, 10 flow steps); expect more on an
+  RTX 4090. The node logs the warm-up time when it loads.
+- `.venv-policy` holds LeRobot 0.7.0 for pi0.5 by default. MolmoAct2's release code
+  pins an older vendored LeRobot, so the two cannot share the environment:
+  `WITH_MOLMOACT2=1 scripts/policy-setup` installs MolmoAct2's instead.
+
 ## MolmoAct2
 
 `POLICY=molmoact2` (in the environment or `.env`) runs the fine-tuned MolmoAct2
-instead of the small flow policy:
+instead of the small flow policy. It needs `WITH_MOLMOACT2=1 scripts/policy-setup`
+(see pi0.5 above):
 
 ```bash
 POLICY=molmoact2 scripts/policy
@@ -227,16 +268,20 @@ resolution.
 | `FLOW_STEPS` | 10 | Euler steps per sample |
 | `RETURN_SPEED` | 0.3 | rad/s when easing back to the clutch |
 | `POLICY_UI_PORT` | 8010 | UI port (bound to 127.0.0.1) |
-| `POLICY` | `small_flow` | or `molmoact2` |
+| `POLICY` | `small_flow` | or `pi05`, `molmoact2` |
+| `PI05_CHECKPOINT` | `training/pi05/runs/pi05_bbox_mem/step20000` | a `stepN/` folder |
+| `PI05_DIR` | `training/pi05` | model and preprocessing code |
+| `PI05_PRECISION` | `bf16` | or `fp32` (~20 GB of VRAM) |
+| `PI05_HISTORY_HZ` | 10 | interval of the proprio memory's 10 states, 5..15 Hz |
 | `MOLMOACT2_CHECKPOINT` | `training/molmoact2/checkpoints/molmoact2-think-openarm-bbox-lora-h200/step2000-merged` | |
 | `BLEND_S` | 0.15 (MolmoAct2 0.4) | seconds over which a new chunk is cross-faded in |
 | `POLICY_SPEED` | 1 (MolmoAct2 0.5) | playback speed of the chunks; the UI's **実行速度** slider changes it live |
 | `POLICY_SEED` | 0 | the flow's starting noise, the same for every chunk; `random` for fresh noise |
 
 The node reads `.env` at the repository root when it starts. A variable already
-set in the environment wins over `.env`, except `POLICY` and
-`MOLMOACT2_CHECKPOINT`, which the module passes empty when they are unset so
-that `.env` can choose them.
+set in the environment wins over `.env`, except `POLICY`,
+`MOLMOACT2_CHECKPOINT` and the `PI05_*` settings, which the module passes empty
+when they are unset so that `.env` can choose them.
 
 ## Tests
 

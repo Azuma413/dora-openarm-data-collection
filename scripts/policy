@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Run the small flow policy on the robot, with the browser UI.
+# Run a learned policy on the robot (POLICY=small_flow, pi05 or molmoact2), with the browser UI.
 #
 #   scripts/policy                                   # ROBOT=pedestal-zed
 #   POLICY_CHECKPOINT=training/small_flow/runs/x/latest.pt scripts/policy
 #   EXECUTE_STEPS=15 scripts/policy                  # re-plan every 0.5 s
+#   POLICY=pi05 scripts/policy                       # pi0.5 (training/pi05)
 #
 # Drag the bbox yourself in the browser; scripts/voice is the same with the voice
 # dialogue choosing it. Checks the robot first (scripts/lib/preflight.sh) and

@@ -1,7 +1,7 @@
 [project]
 name = "dora-openarm-policy"
 version = "0.1.0"
-description = "dora-rs node that runs the small flow-matching policy on OpenArm between the IK and the gate, with a browser UI for the bbox"
+description = "dora-rs node that runs a learned policy (small flow, pi0.5, MolmoAct2) on OpenArm between the IK and the gate, with a browser UI for the bbox"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 

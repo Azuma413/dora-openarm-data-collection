@@ -384,3 +384,73 @@ def test_lift_is_refused_without_the_small_flow_policy(node):
     node.fk = None
     node._start_lift(time.monotonic(), "test")
     assert node.lift_plan is None and "small flow" in lines[-1]
+
+
+class FakeMemoryPolicy(FakePolicy):
+    """pi0.5's interface: a proprio memory fed with every measured state."""
+
+    uses_history = True
+    supports_steering = True
+
+    def __init__(self):
+        super().__init__()
+        self.observed = []
+        self.resets = 0
+        self.t_obs = []
+
+    def observe_state(self, t, state16):
+        self.observed.append((t, np.asarray(state16).copy()))
+
+    def reset_history(self):
+        self.resets += 1
+        self.observed.clear()
+
+    def predict(self, head, wrist, state16, bbox, seed=None, t_obs=None, **steer):
+        self.t_obs.append(t_obs)
+        return super().predict(head, wrist, state16, bbox, seed=seed)
+
+
+def test_pi05_defaults_and_arguments():
+    args = build_parser().parse_args(["--policy", "pi05"])
+    resolve_defaults(args)
+    assert (args.execute_steps, args.blend_s, args.speed, args.seed) == (10, 0.15, 1.0, 0)
+    assert args.pi05_checkpoint == "training/pi05/runs/pi05_bbox_mem/step20000"
+    assert (args.pi05_dir, args.pi05_precision, args.history_rate) == ("training/pi05", "bf16", 10.0)
+
+
+def test_pi05_memory_gets_every_state_and_starts_empty_each_episode(node):
+    node.policy = FakeMemoryPolicy()
+    feed_world(node)
+    # Both arms known: every state message adds one 16-D state, right 8 then left 8.
+    n0 = len(node.policy.observed)
+    node.on_event(ev("state_right", state(np.full(8, 0.3)), start_epoch=1))
+    node.on_event(ev("state_left", state(np.full(8, 0.7)), start_epoch=1))
+    assert len(node.policy.observed) == n0 + 2
+    np.testing.assert_allclose(node.policy.observed[-1][1], np.r_[np.full(8, 0.3), np.full(8, 0.7)], atol=1e-6)
+    # Start after the intro: a new episode, the memory is emptied.
+    node.bbox = [0.4, 0.4, 0.6, 0.6]
+    node.shared.requests.put(("action", "start"))
+    node.on_event(ev("tick", pa.array([0])))
+    assert node.ctl.mode == "running" and node.policy.resets == 1
+    node.on_event(ev("state_right", state(np.full(8, 0.3)), start_epoch=1))
+    assert len(node.policy.observed) == 1
+    # Stop and Start again within the episode keeps it.
+    node.shared.requests.put(("action", "stop"))
+    node.on_event(ev("tick", pa.array([0])))
+    node.shared.requests.put(("action", "start"))
+    node.on_event(ev("tick", pa.array([0])))
+    assert node.ctl.mode == "running" and node.policy.resets == 1 and len(node.policy.observed) == 1
+
+
+def test_pi05_lift_is_allowed_with_a_steerable_policy(node):
+    node.policy = FakeMemoryPolicy()
+    node.fk = FakeFK()
+    lines = []
+    node.log = lines.append
+    feed_world(node)
+    node.bbox = [0.4, 0.4, 0.6, 0.6]
+    node.shared.requests.put(("action", "start"))
+    node.on_event(ev("tick", pa.array([0])))
+    node.wrists = FakeFK().wrists(np.zeros(16))
+    node._start_lift(time.monotonic(), "test")
+    assert node.lift_plan is not None, lines

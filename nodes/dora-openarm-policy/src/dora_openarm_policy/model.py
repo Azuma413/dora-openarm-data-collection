@@ -1,4 +1,4 @@
-"""Load the small flow policy from training/small_flow and run it on camera frames.
+"""Load a policy (small flow, MolmoAct2 or pi0.5) and run it on camera frames.
 
 The model code is imported from the training script itself (``small_flow.py``), so
 the network, the bbox drawing and the normalization are the ones it was trained
@@ -67,6 +67,8 @@ def decode_image(
 
 
 class Policy:
+    supports_steering = True  # VLS guidance of its Euler sampler (lift.py)
+
     def __init__(self, checkpoint: Path, small_flow_py: Path, device: str = "cuda", steps: int = 10) -> None:
         import torch
 
@@ -309,3 +311,117 @@ class MolmoAct2Runner:
         head = cv2.resize(head, (320, 180), interpolation=cv2.INTER_AREA)
         wrist = cv2.resize(wrist_rgb, (320, 200), interpolation=cv2.INTER_AREA)
         return cv2.cvtColor(np.vstack([head, wrist]), cv2.COLOR_RGB2BGR)
+
+
+# ---------------------------------------------------------------------------------------------
+# pi0.5 (training/pi05): LeRobot pi0.5 with the bbox token and AIRoA-0's proprio memory.
+
+
+def _import_pi05(pi05_dir: Path):
+    """training/pi05/policy.py and the modules it imports (common, data, model), by path.
+
+    Their names are generic, so the directory is on sys.path only while importing; the
+    modules stay in sys.modules. This node's own modules are all package-qualified."""
+    pi05_dir = Path(pi05_dir).resolve()
+    if not (pi05_dir / "policy.py").exists():
+        raise FileNotFoundError(f"{pi05_dir}: no policy.py (PI05_DIR should be training/pi05)")
+    for name in ("common", "data", "model", "policy"):
+        loaded = sys.modules.get(name)
+        if loaded is not None and Path(getattr(loaded, "__file__", "") or "").parent != pi05_dir:
+            raise ImportError(f"another module named {name!r} is already imported ({loaded.__file__})")
+    sys.path.insert(0, str(pi05_dir))
+    try:
+        import policy as pi05_policy  # noqa: PLC0415 - training/pi05/policy.py
+    finally:
+        sys.path.remove(str(pi05_dir))
+    return pi05_policy
+
+
+class Pi05Runner:
+    """Same interface as Policy, plus the proprio memory: ``observe_state`` with every
+    measured state and ``reset_history`` at the start of an episode.
+
+    The checkpoint folder (training/pi05/runs/<run>/stepN/) holds the bf16 EMA weights,
+    config.json, policy_config.json (normalization, instruction) and the tokenizer; the
+    preprocessing (resize, letterbox, bbox drawing, prompt, history sampling) is
+    training/pi05's own code, imported by path."""
+
+    uses_history = True
+    supports_steering = True
+
+    def __init__(
+        self,
+        checkpoint: Path,
+        pi05_dir: Path,
+        device: str = "cuda",
+        steps: int = 10,
+        precision: str = "bf16",
+        history_rate_hz: float = 10.0,
+    ) -> None:
+        import torch
+
+        self.torch = torch
+        if device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA is not available")
+        self.mod = _import_pi05(pi05_dir)
+        self.inner = self.mod.OpenArmPI05.load(
+            str(checkpoint), device=device, history_rate_hz=history_rate_hz, precision=precision
+        )
+        self.device = device
+        self.steps = steps
+        self.horizon = int(self.inner.cfg.chunk_size)
+        self.step_trained = self.inner.meta.get("step")
+        self.max_dim = int(self.inner.model.config.max_action_dim)
+
+    def observe_state(self, t: float, state16: np.ndarray) -> None:
+        self.inner.observe_state(t, np.asarray(state16, np.float32))
+
+    def reset_history(self) -> None:
+        self.inner.reset()
+
+    def warm_up(self) -> float:
+        head = np.zeros((720, 1280, 3), np.uint8)
+        wrist = np.zeros((600, 960, 3), np.uint8)
+        state = np.zeros(16, np.float32)
+        bbox = np.array([500, 300, 700, 450], np.float32)
+        for _ in range(3):
+            t0 = time.monotonic()
+            self.predict(head, wrist, state, bbox, seed=0, t_obs=t0)
+        return time.monotonic() - t0
+
+    def _noise(self, seed: int | None):
+        if seed is None:
+            return None
+        g = np.random.default_rng(seed)
+        return g.standard_normal((self.horizon, self.max_dim)).astype(np.float32)
+
+    def predict(
+        self,
+        head_rgb: np.ndarray,
+        wrist_rgb: np.ndarray,
+        state16: np.ndarray,
+        bbox_1280: np.ndarray,
+        seed: int | None = None,
+        reward=None,
+        guidance: float = 0.0,
+        refine: int = 1,
+        t_obs: float | None = None,
+    ) -> np.ndarray:
+        """``t_obs``: monotonic time of the observation; the memory uses the states
+        measured before it. ``seed``: the flow's starting noise (None: fresh)."""
+        t = time.monotonic() if t_obs is None else t_obs
+        args = (t, head_rgb, wrist_rgb, np.asarray(state16, np.float32), np.asarray(bbox_1280, np.float32))
+        if reward is not None and guidance > 0:
+            chunk = self.inner.predict_steered(
+                *args, reward=reward, guidance=guidance, refine=refine, noise=self._noise(seed),
+                num_steps=self.steps,
+            )
+        else:
+            chunk = self.inner.predict(*args, noise=self._noise(seed), num_steps=self.steps)
+        self.torch.cuda.synchronize()
+        return np.asarray(chunk, np.float64)
+
+    def model_view(self, head_rgb: np.ndarray, wrist_rgb: np.ndarray, bbox_1280: np.ndarray) -> np.ndarray:
+        """The two 224x224 inputs (head_left with the bbox, wrist_right) side by side, BGR."""
+        head, wrist = self.inner.images(head_rgb, wrist_rgb, np.asarray(bbox_1280, np.float32))
+        return cv2.cvtColor(np.hstack([head, wrist]), cv2.COLOR_RGB2BGR)
