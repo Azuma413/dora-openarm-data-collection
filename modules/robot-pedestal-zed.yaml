@@ -152,7 +152,7 @@ nodes:
   - id: wrist-right
     path: ../opencv-video-capture
     env:
-      CAPTURE_PATH: "/dev/v4l/by-path/pci-0000:00:14.0-usbv3-0:1.2:1.0-video-index0"
+      CAPTURE_PATH: "${WRIST_RIGHT_CAPTURE_PATH:-/dev/v4l/by-path/pci-0000:00:14.0-usbv3-0:1.2:1.0-video-index0}"
       ENCODING: "jpeg"
       IMAGE_HEIGHT: 600
       IMAGE_WIDTH: 960
@@ -166,7 +166,7 @@ nodes:
     path: ../opencv-video-capture
     env:
       # See wrist-right.
-      CAPTURE_PATH: "/dev/v4l/by-path/pci-0000:00:14.0-usbv3-0:1.1:1.0-video-index0"
+      CAPTURE_PATH: "${WRIST_LEFT_CAPTURE_PATH:-/dev/v4l/by-path/pci-0000:00:14.0-usbv3-0:1.1:1.0-video-index0}"
       ENCODING: "jpeg"
       IMAGE_HEIGHT: 600
       IMAGE_WIDTH: 960

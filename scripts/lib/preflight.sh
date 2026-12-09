@@ -64,10 +64,15 @@ preflight_no_dataflow() {
 preflight_cameras() {
   local missing=()
   ls /dev/v4l/by-id/*ZED* >/dev/null 2>&1 || missing+=("ZED Mini (head)")
-  [ -e /dev/v4l/by-path/pci-0000:00:14.0-usbv3-0:1.2:1.0-video-index0 ] || missing+=("right wrist camera")
-  [ -e /dev/v4l/by-path/pci-0000:00:14.0-usbv3-0:1.1:1.0-video-index0 ] || missing+=("left wrist camera")
+  local wrist_right="${WRIST_RIGHT_CAPTURE_PATH:-/dev/v4l/by-path/pci-0000:00:14.0-usbv3-0:1.2:1.0-video-index0}"
+  [ -e "$wrist_right" ] || missing+=("right wrist camera ($wrist_right; set WRIST_RIGHT_CAPTURE_PATH)")
+  local wrist_left="${WRIST_LEFT_CAPTURE_PATH:-/dev/v4l/by-path/pci-0000:00:14.0-usbv3-0:1.1:1.0-video-index0}"
+  [ -e "$wrist_left" ] || missing+=("left wrist camera ($wrist_left; set WRIST_LEFT_CAPTURE_PATH)")
   if [ ${#missing[@]} -gt 0 ]; then
     preflight_fail "not found: ${missing[*]}. Check the USB hub (its power cable and power button) and the cables."
+  fi
+  if [ "$wrist_right" -ef "$wrist_left" ]; then
+    preflight_fail "both wrist camera paths resolve to the same device"
   fi
   preflight_say "cameras ok: ZED, both wrists"
 }
