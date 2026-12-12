@@ -29,7 +29,7 @@ import torch.distributed as dist
 from safetensors.torch import save_file
 from transformers import AutoTokenizer
 
-from common import ACT_DIM, ARM_DIMS, FPS, HISTORY_DROP_PROB, HORIZON, STATIC_MAX_FRAMES, task_instruction
+from common import ACT_DIM, ARM_DIMS, ARM_JOINTS, FPS, HISTORY_DROP_PROB, HORIZON, STATIC_MAX_FRAMES, task_instruction
 from data import PI05Dataset, Timeline, load_norms, to_model_inputs
 from model import TOKENIZER_MAX_LENGTH, load_pretrained, masked_flow_loss
 
@@ -113,8 +113,10 @@ def evaluate(model, ds: PI05Dataset, device, batch_size, an, seed=0):
     g = torch.Generator(device=device).manual_seed(seed)
     rng = np.random.default_rng(seed)
     n = len(ds)
-    acc = {"flow": 0.0, "mse": 0.0, "mse_nomem": 0.0, "w": 0.0}
+    acc = {"flow": 0.0, "mse": 0.0, "mse_nomem": 0.0, "w": 0.0, "mem_effect": 0.0}
     gt_path, pr_path, restart_gt, restart_pr = [], [], [], []
+    rr_gt, rr_pr, rr_nm = [], [], []  # the right arm restarting after >= 0.5 s still (the press)
+    right = ARM_JOINTS["right"]
     for b0 in range(0, n, batch_size):
         js = ds.positions[b0:b0 + batch_size]
         items = [ds.item(int(j), rng, drop_history=False, rate_hz=10.0) for j in js]
@@ -139,7 +141,10 @@ def evaluate(model, ds: PI05Dataset, device, batch_size, an, seed=0):
         nomem["hist_age"] = torch.zeros_like(nomem["hist_age"])
         pred_nm = sample_chunk(model, inputs[:4] + (nomem,), noise)
         acc["mse_nomem"] += float((((pred_nm - act) ** 2) * m).sum() / ACT_DIM)
+        # how much the memory changes the chunk (normalised units, valid steps)
+        acc["mem_effect"] += float(((pred - pred_nm).abs() * m).sum() / ACT_DIM)
         acc["w"] += w
+        pn = an.unnorm(pred_nm.cpu().numpy())
         # motion in radians: path length of the arm joints over the valid part of the chunk
         pa = an.unnorm(pred.cpu().numpy())[:, :, ARM_DIMS]
         ga = an.unnorm(act.cpu().numpy())[:, :, ARM_DIMS]
@@ -157,10 +162,18 @@ def evaluate(model, ds: PI05Dataset, device, batch_size, an, seed=0):
             # "restart" frames: the last 0.5 s of history is still, the demonstration moves on
             recent = hist[:5][hm[:5]]
             if len(recent) >= 5:
-                still = np.abs(ds.sn.unnorm(recent)[:, ARM_DIMS] - ds.sn.unnorm(batch["state"][k].numpy())[ARM_DIMS]).max() < 0.01
+                now_state = ds.sn.unnorm(batch["state"][k].numpy())
+                past = ds.sn.unnorm(recent)
+                still = np.abs(past[:, ARM_DIMS] - now_state[ARM_DIMS]).max() < 0.01
                 if still and gp > 0.1:
                     restart_gt.append(gp)
                     restart_pr.append(pp)
+                r_still = np.abs(past[:, right] - now_state[right]).max() < 0.01
+                r_gt = np.abs(np.diff(an.unnorm(act[k, :L].cpu().numpy())[:, right], axis=0)).sum()
+                if r_still and r_gt > 0.05:
+                    rr_gt.append(r_gt)
+                    rr_pr.append(np.abs(np.diff(an.unnorm(pred[k, :L].cpu().numpy())[:, right], axis=0)).sum())
+                    rr_nm.append(np.abs(np.diff(pn[k, :L][:, right], axis=0)).sum())
     out = {
         "val_flow_loss": acc["flow"] / max(acc["w"], 1),
         "val_chunk_mse": acc["mse"] / max(acc["w"], 1),
@@ -168,6 +181,11 @@ def evaluate(model, ds: PI05Dataset, device, batch_size, an, seed=0):
         "motion_ratio": float(np.sum(pr_path) / max(np.sum(gt_path), 1e-6)),
         "restart_frames": len(restart_gt),
         "restart_motion_ratio": float(np.sum(restart_pr) / max(np.sum(restart_gt), 1e-6)) if restart_gt else float("nan"),
+        "mem_effect": acc["mem_effect"] / max(acc["w"], 1),
+        "memory_scale": model.proprio_memory.scale(),
+        "right_restart_frames": len(rr_gt),
+        "right_restart_ratio": float(np.sum(rr_pr) / np.sum(rr_gt)) if rr_gt else float("nan"),
+        "right_restart_ratio_nomem": float(np.sum(rr_nm) / np.sum(rr_gt)) if rr_gt else float("nan"),
     }
     out.update(bbox_response(model, ds, device, batch_size))
     model.train()
@@ -296,7 +314,7 @@ def main():
     policy, cfg, ref_rms = load_pretrained(a.base, device="cuda", gradient_checkpointing=not a.no_grad_ckpt)
     model = policy.model
     model.train()
-    log_print(rank, f"bbox token scale: language-token RMS {ref_rms:.3f} -> starts at {0.1 * ref_rms:.3f}; proprio memory gate starts at 0 (AIRoA-0)")
+    log_print(rank, f"bbox and memory token scale: language-token RMS {ref_rms:.3f} -> start at {0.1 * ref_rms:.3f}")
     n_new = sum(p.numel() for m in model.extra_modules() for p in m.parameters())
     log_print(rank, f"params {sum(p.numel() for p in model.parameters()) / 1e9:.3f}B (new {n_new / 1e6:.1f}M)")
     train_model = FlowLoss(model)
@@ -337,6 +355,7 @@ def main():
     import transformers
     meta = {"base": a.base, "instruction": task_instruction(), "cameras": ["head_left", "wrist_right"],
             "fps": FPS, "horizon": HORIZON, "max_static": a.max_static,
+            "memory_output": model.proprio_memory.output, "memory_features": model.proprio_memory.features,
             "versions": {"torch": torch.__version__, "transformers": transformers.__version__,
                          "lerobot": lerobot.__version__}}
     for step, batch in enumerate(loader, 1):

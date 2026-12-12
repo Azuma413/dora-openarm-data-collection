@@ -1,7 +1,7 @@
 """Training samples for the pi0.5 OpenArm policy.
 
-The training timeline of every episode is the recorded one with each static hold cut to at most
-one action chunk (common.trimmed_keep_mask). Samples and action chunks are taken on that timeline,
+The training timeline of every episode is the recorded one with each hold of the measured state
+(both arms still) cut to at most one action chunk (common.trimmed_keep_mask). Samples and action chunks are taken on that timeline,
 so no 1 s chunk is pure hold for longer than the chunk itself.
 
 Per sample: head_left (bbox drawn) and wrist_right letterboxed to 224x224, the pi0.5 prompt with
@@ -69,7 +69,7 @@ class Timeline:
         for e in eps:
             g = np.flatnonzero(self.ep == e)
             n_total += len(g)
-            keep = trimmed_keep_mask(self.action[g], max_static) if max_static > 0 else np.ones(len(g), bool)
+            keep = trimmed_keep_mask(self.state[g], max_static) if max_static > 0 else np.ones(len(g), bool)
             kept = g[keep]
             s = sum(len(x) for x in idx)
             idx.append(kept)

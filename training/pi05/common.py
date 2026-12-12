@@ -17,6 +17,7 @@ HORIZON = 30  # action chunk length (steps at 30 Hz = 1 s)
 ACT_DIM = 16  # [right j1..j7, right gripper, left j1..j7, left gripper]
 GRIPPER_DIMS = (7, 15)
 ARM_DIMS = [i for i in range(ACT_DIM) if i not in GRIPPER_DIMS]
+ARM_JOINTS = {"right": list(range(0, 7)), "left": list(range(8, 15))}
 IMAGE_SIZE = 224
 # Content size of each camera after an aspect-preserving resize to a 224 px long side.
 CAMERA_HW = {"head_left": (126, 224), "wrist_right": (140, 224)}
@@ -34,12 +35,16 @@ HISTORY_DROP_PROB = 0.25
 HISTORY_SEED = 42
 HISTORY_EVAL_RATE_HZ = 10.0
 
-# Static-interval trimming: a run where the commanded arm joints stay put is cut to at most one
-# action chunk (keeping its beginning and end), so no training chunk is pure hold for longer than
-# the chunk itself while short holds (contact, settling) stay in the data.
-STATIC_STEP_TOL = 5e-4  # rad per frame, max over arm joints
-STATIC_DRIFT_TOL = 1e-2  # rad, max over arm joints from the frame before the run
-STATIC_MAX_FRAMES = HORIZON
+# Static-interval trimming, judged on what the policy sees: a hold is a run where every arm
+# joint of the MEASURED state (observation.state) stays within STATIC_DRIFT_TOL of the run's
+# first frame. Holds longer than STATIC_MAX_FRAMES are cut to that length (keeping their
+# beginning and end). The cap is the number of chunk steps the robot executes before it
+# re-plans (10): from a still input the next 10 training steps then (almost) always move, so the
+# policy does not learn chunks that leave its own input unchanged and get re-planned forever.
+# The commanded joints are not used: while the hands press the patch the commands keep creeping
+# into the body although the arms (and the images) do not move.
+STATIC_DRIFT_TOL = 1e-2  # rad, max over the 14 arm joints from the hold's first frame
+STATIC_MAX_FRAMES = 10  # frames (0.33 s), the steps executed per re-plan (dora-openarm-policy EXECUTE_STEPS)
 
 
 def task_instruction(color: str = DEFAULT_COLOR_NAME, template: str = DEFAULT_TASK_TEMPLATE) -> str:
@@ -122,45 +127,35 @@ class Normalizer:
 # training timeline
 
 
-def static_runs(action_ep: np.ndarray):
-    """Runs of frames during which the commanded arm joints do not move.
-
-    Frame t (t >= 1) is static when |a[t] - a[t-1]| < STATIC_STEP_TOL and |a[t] - a[r-1]| <
-    STATIC_DRIFT_TOL on every arm joint, r being the first frame of the run. Returns a list of
-    (start, length) in episode-local frame indices; the hold also includes frame start-1."""
-    a = action_ep[:, ARM_DIMS]
-    runs, r = [], None
-    for t in range(1, len(a)):
-        step_ok = np.abs(a[t] - a[t - 1]).max() < STATIC_STEP_TOL
-        if r is not None and step_ok and np.abs(a[t] - a[r - 1]).max() < STATIC_DRIFT_TOL:
-            continue
-        if r is not None:
-            runs.append((r, t - r))
-            r = None
-        if step_ok:
-            r = t
-    if r is not None:
-        runs.append((r, len(a) - r))
+def static_runs(state_ep: np.ndarray):
+    """Holds of the measured state: consecutive runs in which every arm joint stays within
+    STATIC_DRIFT_TOL of the run's first frame (each run starts where the previous one left that
+    band). Returns (start, length) in episode-local frame indices, runs of any length."""
+    x = state_ep[:, ARM_DIMS]
+    runs, start = [], 0
+    for t in range(1, len(x) + 1):
+        if t == len(x) or np.abs(x[t] - x[start]).max() >= STATIC_DRIFT_TOL:
+            runs.append((start, t - start))
+            start = t
     return runs
 
 
-def trimmed_keep_mask(action_ep: np.ndarray, max_frames: int = STATIC_MAX_FRAMES) -> np.ndarray:
-    """Keep mask for one episode: every hold (run + the frame before it) is cut to `max_frames`
-    frames, keeping its beginning and its end. Cutting can join a hold with a neighbouring one,
-    so this repeats on the trimmed sequence until no hold is longer than `max_frames`."""
-    kept = np.arange(len(action_ep))
+def trimmed_keep_mask(state_ep: np.ndarray, max_frames: int = STATIC_MAX_FRAMES) -> np.ndarray:
+    """Keep mask for one episode: every hold of the measured state longer than `max_frames` is
+    cut to `max_frames` frames, keeping its beginning and its end. Cutting can join a hold with
+    a neighbouring one, so this repeats on the trimmed sequence until no hold is longer."""
+    kept = np.arange(len(state_ep))
+    head = (max_frames + 1) // 2
+    tail = max_frames - head
     while True:
         drop = np.zeros(len(kept), bool)
-        for s, n in static_runs(action_ep[kept]):
-            if n + 1 <= max_frames:  # the hold is frames s-1 .. s+n-1
-                continue
-            head = (max_frames - 1) // 2  # run frames kept after s-1
-            tail = max_frames - 1 - head
-            drop[s + head:s + n - tail] = True
+        for s, n in static_runs(state_ep[kept]):
+            if n > max_frames:
+                drop[s + head:s + n - tail] = True
         if not drop.any():
             break
         kept = kept[~drop]
-    keep = np.zeros(len(action_ep), bool)
+    keep = np.zeros(len(state_ep), bool)
     keep[kept] = True
     return keep
 

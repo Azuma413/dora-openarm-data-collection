@@ -9,12 +9,15 @@ pi0.py: TemporalMemoryCompressor, Pi0._build_proprio_memory_tokens,
 Pi0._apply_temporal_proprio_prefix_gate, Pi0._compose_prefix_tokens; settings from
 src/post_training/configuration.py: hidden_dim 256, 4 memory tokens, no delta features, tokens in
 the prefix, prefix_token_scale 0.1, no gate warm-up, elapsed-time encoding):
-  history token  = Linear(state) + time_encoding(age)            (masked slots -> 0)
+  history token  = Linear([state, (current - state) x 10]) + time_encoding(age)  (masked -> 0)
   context        = Linear(mean prompt embedding) + Linear(current state)
   queries        = slot embeddings + Linear(context)
   memory         = out_proj(single-head masked attention(queries, history)), zero if no history
-  prefix tokens  = tanh(memory) * tanh(gate) * 0.1, gate initialised at 0; the four tokens are
-                   padded out of the prefix when the sample has no history at all.
+  prefix tokens  = RMS-normalised memory x learnable gain (0.1x the language tokens' RMS at the
+                   start); padded out of the prefix when the sample has no history at all.
+                   AIRoA-0's tanh(memory) * tanh(gate) * 0.1 with the gate at 0 never opened when
+                   the branch is new (see ProprioMemory); it is kept as output="gate" only to load
+                   the first run's checkpoints.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from common import ACT_DIM, HISTORY_SLOTS, HORIZON
 PREFIX_SCALE = 0.1
 N_MEMORY_TOKENS = 4
 MEMORY_HIDDEN = 256
+DELTA_SCALE = 10.0  # (state - history) in normalised units, x10
 TOKENIZER_MAX_LENGTH = 96
 
 
@@ -84,32 +88,6 @@ class TemporalMemoryCompressor(nn.Module):
         return self.out_proj(pooled)
 
 
-class ProprioMemory(nn.Module):
-    def __init__(self, width: int, state_dim: int = ACT_DIM, hidden: int = MEMORY_HIDDEN,
-                 n_tokens: int = N_MEMORY_TOKENS, prefix_scale: float = PREFIX_SCALE):
-        super().__init__()
-        self.hidden, self.prefix_scale = hidden, prefix_scale
-        self.prompt_proj = flax_linear(width, hidden)  # temporal_prompt_proj
-        self.in_proj = flax_linear(state_dim, hidden)  # proprio_memory_in_proj
-        self.context_proj = flax_linear(state_dim, hidden)  # proprio_memory_context_proj
-        self.compressor = TemporalMemoryCompressor(hidden, n_tokens, width)
-        self.gate_raw = nn.Parameter(torch.zeros(()))  # temporal_proprio_prefix_gate_raw
-
-    def forward(self, hist, ages, mask, state, prompt_tokens, prompt_mask):
-        """hist (B,S,16) normalised measured states (zeros where masked), ages (B,S) s, mask (B,S),
-        state (B,16) normalised current state, prompt_tokens (B,L,width) embedded prompt."""
-        mask = mask.bool()
-        tok = self.in_proj(hist.float()) + time_encoding(ages, self.hidden)
-        tok = torch.where(mask[..., None], tok, torch.zeros_like(tok))
-        pm = prompt_mask.to(prompt_tokens.dtype)[..., None]
-        summary = (prompt_tokens * pm).sum(1) / pm.sum(1).clamp_min(1.0)
-        context = self.prompt_proj(summary.float()) + self.context_proj(state.float())
-        mem = self.compressor(tok, mask, context)
-        mem_mask = mask.any(-1, keepdim=True).expand(-1, mem.shape[1])
-        gate = torch.tanh(self.gate_raw) * self.prefix_scale
-        return torch.tanh(mem.float()) * gate, mem_mask
-
-
 class ScaledTokens(nn.Module):
     """d -> width tokens, RMS-normalised, times a learnable per-channel gain. `set_scale` puts the
     gain at PREFIX_SCALE x the reference RMS once the backbone weights are loaded."""
@@ -128,6 +106,77 @@ class ScaledTokens(nn.Module):
         y = self.proj(self.norm(h))
         y = y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + 1e-6)
         return y * self.gain
+
+
+class ProprioMemory(nn.Module):
+    """AIRoA-0's history tokenizer and compressor, with one change at the output.
+
+    output="scaled" (default): the compressed memory is RMS-normalised and multiplied by a
+    learnable gain that starts at 0.1x the language tokens' RMS, like the bbox token.
+    output="gate" (AIRoA-0, runs/pi05_bbox_mem): tanh(memory) * tanh(gate) * 0.1 with the gate
+    starting at 0. Measured on that run: the gate stayed at 0.0036 after 20k steps (its gradient
+    changes sign batch to batch), the branch's gradients were ~1e-8 (Adam's eps) and ~1e-16 on
+    the query/key path, the tokens sat below Gemma's RMSNorm eps (0.26x the language tokens
+    after the norm), and the predictions did not change without the history. A closed gate
+    keeps the branch from learning and an untrained branch gives the gate nothing to open for.
+
+    features="delta" (default): each slot is [state, (current - state) x 10] instead of the state
+    alone (AIRoA-0's temporal_proprio_use_delta, which its frequency recipe leaves off). Measured
+    with a state-only MLP on this data: the 10 Hz history as deltas cuts the validation chunk MSE
+    from 0.107 to 0.036 (0.060 vs 0.138 where the right arm restarts after a hold); the same
+    history as absolute states only to 0.101. features="absolute" loads the first run."""
+
+    def __init__(self, width: int, state_dim: int = ACT_DIM, hidden: int = MEMORY_HIDDEN,
+                 n_tokens: int = N_MEMORY_TOKENS, prefix_scale: float = PREFIX_SCALE, output: str = "scaled",
+                 features: str = "delta"):
+        super().__init__()
+        if output not in ("scaled", "gate"):
+            raise ValueError(f"unknown memory output {output!r}")
+        if features not in ("delta", "absolute"):
+            raise ValueError(f"unknown memory features {features!r}")
+        self.hidden, self.prefix_scale, self.output, self.features = hidden, prefix_scale, output, features
+        self.prompt_proj = flax_linear(width, hidden)  # temporal_prompt_proj
+        in_dim = 2 * state_dim if features == "delta" else state_dim
+        self.in_proj = flax_linear(in_dim, hidden)  # proprio_memory_in_proj
+        self.context_proj = flax_linear(state_dim, hidden)  # proprio_memory_context_proj
+        self.compressor = TemporalMemoryCompressor(hidden, n_tokens, width)
+        if output == "gate":
+            self.gate_raw = nn.Parameter(torch.zeros(()))  # temporal_proprio_prefix_gate_raw
+        else:
+            self.gain = nn.Parameter(torch.ones(width))  # set by set_scale once the backbone is loaded
+
+    def set_scale(self, ref_rms: float):
+        if self.output == "scaled":
+            with torch.no_grad():
+                self.gain.fill_(self.prefix_scale * ref_rms)
+
+    def scale(self) -> float:
+        """Current output scale (mean gain, or the gate's tanh(g) * 0.1)."""
+        if self.output == "gate":
+            return float(torch.tanh(self.gate_raw.detach()) * self.prefix_scale)
+        return float(self.gain.detach().abs().mean())
+
+    def forward(self, hist, ages, mask, state, prompt_tokens, prompt_mask):
+        """hist (B,S,16) normalised measured states (zeros where masked), ages (B,S) s, mask (B,S),
+        state (B,16) normalised current state, prompt_tokens (B,L,width) embedded prompt."""
+        mask = mask.bool()
+        feats = hist.float()
+        if self.features == "delta":
+            # AIRoA-0's temporal_proprio_use_delta ([history, state - history]), the delta scaled up:
+            # 0.1-1 s of motion is a few hundredths in normalised units.
+            delta = (state.float()[:, None, :] - feats) * DELTA_SCALE
+            feats = torch.cat([feats, torch.where(mask[..., None], delta, torch.zeros_like(delta))], -1)
+        tok = self.in_proj(feats) + time_encoding(ages, self.hidden)
+        tok = torch.where(mask[..., None], tok, torch.zeros_like(tok))
+        pm = prompt_mask.to(prompt_tokens.dtype)[..., None]
+        summary = (prompt_tokens * pm).sum(1) / pm.sum(1).clamp_min(1.0)
+        context = self.prompt_proj(summary.float()) + self.context_proj(state.float())
+        mem = self.compressor(tok, mask, context).float()
+        mem_mask = mask.any(-1, keepdim=True).expand(-1, mem.shape[1])
+        if self.output == "gate":
+            return torch.tanh(mem) * (torch.tanh(self.gate_raw) * self.prefix_scale), mem_mask
+        mem = mem * torch.rsqrt(mem.pow(2).mean(-1, keepdim=True) + 1e-6)  # 0 stays 0 (no history)
+        return mem * self.gain, mem_mask
 
 
 class BBoxToken(nn.Module):
@@ -154,7 +203,9 @@ class OpenArmPI05Model(PI05Pytorch):
     def __init__(self, config, rtc_processor=None):
         super().__init__(config, rtc_processor=rtc_processor)
         width = self.paligemma_with_expert.paligemma.config.text_config.hidden_size
-        self.proprio_memory = ProprioMemory(width)
+        # "gate" / "absolute" only to load checkpoints of the first run (set by policy.OpenArmPI05.load).
+        self.proprio_memory = ProprioMemory(width, output=getattr(config, "openarm_memory_output", "scaled"),
+                                            features=getattr(config, "openarm_memory_features", "delta"))
         self.bbox_token = BBoxToken(width)
 
     def extra_modules(self):
@@ -162,13 +213,14 @@ class OpenArmPI05Model(PI05Pytorch):
 
     @torch.no_grad()
     def init_extra_token_scale(self) -> float:
-        """bbox token scale: 0.1x the RMS of language tokens as they enter the transformer (Gemma
-        scales looked-up embeddings by sqrt(width) inside the embedding module)."""
+        """bbox and memory token scale: 0.1x the RMS of language tokens as they enter the
+        transformer (Gemma scales looked-up embeddings by sqrt(width) inside the embedding module)."""
         emb = self.paligemma_with_expert.paligemma.model.language_model.get_input_embeddings()
         ids = torch.arange(0, emb.num_embeddings, 97, device=emb.weight.device)[None]
         x = self.paligemma_with_expert.embed_language_tokens(ids).float()
         ref = float(x.pow(2).mean(-1).sqrt().mean())
         self.bbox_token.out.set_scale(ref)
+        self.proprio_memory.set_scale(ref)
         return ref
 
     def embed_prefix(self, images, img_masks, tokens, masks, states=None, state_masks=None):

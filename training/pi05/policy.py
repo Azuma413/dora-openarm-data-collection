@@ -55,6 +55,14 @@ class OpenArmPI05:
         ckpt_dir = Path(ckpt_dir)
         meta = json.loads((ckpt_dir / "policy_config.json").read_text())
         cfg = PreTrainedConfig.from_pretrained(ckpt_dir)
+        from safetensors import safe_open
+
+        with safe_open(str(ckpt_dir / "model.safetensors"), "pt") as f:
+            gated = "proprio_memory.gate_raw" in f.keys()
+            in_dim = f.get_slice("proprio_memory.in_proj.weight").get_shape()[1]
+        # The first run (runs/pi05_bbox_mem) used AIRoA-0's gate and absolute history states.
+        cfg.openarm_memory_output = "gate" if gated else "scaled"
+        cfg.openarm_memory_features = "absolute" if in_dim == ACT_DIM else "delta"
         cfg.device = "cpu"  # build and convert on the CPU, then move (keeps GPU peak at the bf16 size)
         cfg.gradient_checkpointing = False
         # Every parameter is overwritten by the strict load below, so skip the random init
