@@ -8,6 +8,39 @@
 #   wait_for_dataflow    until dora has stopped (Ctrl+C reaches it through stop_dataflow).
 #   forward_enter_to_policy PORT   the same, turning each Enter into the policy UI's
 #                        "湿布を受け取った".
+#
+# Sourcing it also exports .env at the repository root (see load_dotenv).
+
+# KEY=VALUE lines of a file (default .env) exported where the variable is unset or
+# empty, so a variable given on the command line wins. As the policy node reads it:
+# comments (#), blank lines, `export KEY=...` and quoted values are understood;
+# nothing is expanded or run. A missing file is not an error.
+load_dotenv() {
+  local file="${1:-.env}" line key value
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in '' | '#'*) continue ;; esac
+    line="${line#export }"
+    case "$line" in *=*) ;; *) continue ;; esac
+    key="${line%%=*}"
+    key="${key%"${key##*[![:space:]]}"}"
+    value="${line#*=}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [ ${#value} -ge 2 ] && { [[ "$value" == \"*\" ]] || [[ "$value" == \'*\' ]]; }; then
+      value="${value:1:${#value}-2}"
+    elif [[ "$value" == *" #"* ]]; then
+      value="${value%% #*}"
+      value="${value%"${value##*[![:space:]]}"}"
+    fi
+    if [ -z "${!key:-}" ]; then
+      export "$key=$value"
+    fi
+  done <"$file"
+}
+load_dotenv .env
 
 PREFLIGHT_CAN="${CAN_INTERFACES:-can0 can1}"
 
@@ -55,6 +88,21 @@ preflight_can() {
   preflight_say "CAN ok: $(for i in $PREFLIGHT_CAN; do printf '%s ' "$(ip -br link show "$i" | awk '{print $1"="$2}')"; done)"
 }
 
+# The voice assistant's speech: a local VOICEVOX engine (docker, CPU), started if needed.
+VOICEVOX_IMAGE="${VOICEVOX_IMAGE:-voicevox/voicevox_engine:cpu-latest}"
+preflight_voicevox() {
+  local url="${VOICEVOX_URL:-http://127.0.0.1:50021}" i
+  if ! curl -s -m 2 "$url/version" >/dev/null; then
+    command -v docker >/dev/null || preflight_fail "no VOICEVOX engine at $url and no docker to start one"
+    docker start voicevox_engine >/dev/null 2>&1 \
+      || docker run -d --name voicevox_engine -p 127.0.0.1:50021:50021 "$VOICEVOX_IMAGE" >/dev/null \
+      || preflight_fail "could not start the VOICEVOX engine ($VOICEVOX_IMAGE)"
+    for i in $(seq 1 60); do curl -s -m 1 "$url/version" >/dev/null && break; sleep 0.5; done
+  fi
+  curl -s -m 2 "$url/version" >/dev/null || preflight_fail "the VOICEVOX engine at $url does not answer"
+  preflight_say "VOICEVOX $(curl -s -m 2 "$url/version" | tr -d '"') at $url"
+}
+
 preflight_no_dataflow() {
   if ps -eo args | grep -q "[.]venv/bin/dora run"; then
     preflight_fail "a dataflow is already running (it holds the CAN bus and the cameras). Stop it with Ctrl+C in its terminal, or Quit in http://localhost:8000/"
@@ -77,6 +125,19 @@ preflight_cameras() {
   preflight_say "cameras ok: ZED, both wrists"
 }
 
+# The left wrist's J6 motor presses its connector past -10 deg and drops off the bus
+# when torque comes on; a limp wrist can fall there (scripts/lib/check_wrist.py).
+preflight_wrist() {
+  local out status
+  out=$(.venv/bin/python scripts/lib/check_wrist.py can1 2>/dev/null)
+  status=$?
+  out="${out##*$'\n'}"
+  if [ "$status" -ne 0 ]; then
+    preflight_fail "${out:-cannot read the left J6}"
+  fi
+  preflight_say "$out"
+}
+
 preflight_robot() {
   preflight_no_dataflow
   case "${ROBOT:-}" in
@@ -84,6 +145,9 @@ preflight_robot() {
   esac
   preflight_can
   preflight_cameras
+  case "${ROBOT:-}" in
+    pedestal*) preflight_wrist ;;
+  esac
 }
 
 start_dataflow() {

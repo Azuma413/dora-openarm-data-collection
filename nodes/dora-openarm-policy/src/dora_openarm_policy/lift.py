@@ -72,6 +72,12 @@ class ArmFK:
         self._origin_pos = self.data.site_xpos[origin].copy()
         self._origin_rot = self.data.site_xmat[origin].reshape(3, 3).copy()
         self._chains = {side: self._chain(side) for side in SIDES}
+        self._site_rot = {
+            side: _quat_to_matrix(
+                m.site_quat[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, f"{side}_ee_control_point")]
+            )
+            for side in SIDES
+        }
 
     def _chain(self, side: str) -> dict:
         """Static transforms and hinge axes from the world to the side's wrist site."""
@@ -113,8 +119,42 @@ class ArmFK:
 
     # -- torch (differentiable) ----------------------------------------------
 
-    def torch_wrist(self, side: str, q7):
-        """(..., 7) joint angles -> (..., 3) wrist center in arm_origin; differentiable."""
+    def point(self, q16: np.ndarray, side: str, local: np.ndarray) -> np.ndarray:
+        """xyz in arm_origin of a point fixed in the side's wrist-site frame (e.g. a fingertip)."""
+        self.wrists(q16)  # poses the model
+        site = self.mujoco.mj_name2id(self.model, self.mujoco.mjtObj.mjOBJ_SITE, f"{side}_ee_control_point")
+        world = self.data.site_xpos[site] + self.data.site_xmat[site].reshape(3, 3) @ np.asarray(local, float)
+        return (world - self._origin_pos) @ self._origin_rot
+
+    def points(self, q16: np.ndarray, side: str, locals_: np.ndarray) -> np.ndarray:
+        """(n, 3) arm_origin xyz of n points fixed in the side's wrist-site frame."""
+        self.wrists(q16)
+        site = self.mujoco.mj_name2id(self.model, self.mujoco.mjtObj.mjOBJ_SITE, f"{side}_ee_control_point")
+        rot = self.data.site_xmat[site].reshape(3, 3)
+        world = self.data.site_xpos[site] + np.asarray(locals_, float) @ rot.T
+        return (world - self._origin_pos) @ self._origin_rot
+
+    def points_jacobian(self, q16: np.ndarray, side: str, locals_: np.ndarray, eps: float = 1e-4):
+        """(points (n, 3), d points / d joints (3n, 7)) of the side's 7 joints, by central
+        differences (the model is posed 15 times)."""
+        q16 = np.asarray(q16, np.float64)
+        offset = 0 if side == "right" else 8
+        base = self.points(q16, side, locals_)
+        jac = np.zeros((base.size, 7))
+        for i in range(7):
+            plus, minus = q16.copy(), q16.copy()
+            plus[offset + i] += eps
+            minus[offset + i] -= eps
+            jac[:, i] = (self.points(plus, side, locals_) - self.points(minus, side, locals_)).ravel() / (2 * eps)
+        return base, jac
+
+    def torch_point(self, side: str, q7, local):
+        """(..., 7) joint angles -> (..., 3) arm_origin xyz of `local` (wrist-site frame); differentiable."""
+        return self.torch_wrist(side, q7, local=local)
+
+    def torch_wrist(self, side: str, q7, local=None):
+        """(..., 7) joint angles -> (..., 3) wrist center in arm_origin; differentiable.
+        ``local``: a point in the wrist-site frame to return instead of its origin."""
         import torch
 
         dtype, device = q7.dtype, q7.device
@@ -133,6 +173,10 @@ class ArmFK:
                 pos = pos + (rot @ offset.unsqueeze(-1)).squeeze(-1)
                 rot = rot @ r
         world = pos + (rot @ t(self._chains[side]["site_pos"]).unsqueeze(-1)).squeeze(-1)
+        if local is not None:
+            # The site's frame is its body's (site_quat is identity in the MJCF; check()
+            # covers the origin, test_place covers this offset against MuJoCo).
+            world = world + (rot @ t(self._site_rot[side] @ np.asarray(local, float)).unsqueeze(-1)).squeeze(-1)
         return (world - t(self._origin_pos)) @ t(self._origin_rot)
 
     def check(self, trials: int = 20, seed: int = 0) -> float:
@@ -175,6 +219,9 @@ class LiftParams:
     # (median), both still (0.000 m/s median) for ~1.3 s before the left moves.
     still_speed: float = 0.02  # m/s
     still_s: float = 0.5
+    # Then wait this long with the right hand at the press point before lifting
+    # (0: lift as soon as the press is seen, as before).
+    hold_s: float = 0.0
     drop_min: float = 0.07  # right wrist below the left by at least...
     drop_max: float = 0.18  # ...and at most
     reach_xy: float = 0.15
@@ -195,10 +242,12 @@ class PressDetector:
     def __init__(self, params: LiftParams) -> None:
         self.params = params
         self._history: collections.deque = collections.deque()
+        self._pressed_since: float | None = None
         self.last: dict = {}
 
     def reset(self) -> None:
         self._history.clear()
+        self._pressed_since = None
 
     def update(self, now: float, right: np.ndarray, left: np.ndarray) -> bool:
         p = self.params
@@ -207,16 +256,23 @@ class PressDetector:
             self._history.popleft()
         dz = float(right[2] - left[2])
         dxy = float(np.hypot(right[0] - left[0], right[1] - left[1]))
+        at_press = -p.drop_max <= dz <= -p.drop_min and dxy <= p.reach_xy
+        if not at_press:
+            self._pressed_since = None
         old = next((h for h in self._history if now - h[0] <= p.still_s), None)
         span = now - old[0] if old else 0.0
-        if old is None or span < p.still_s * 0.9:
-            self.last = {"dz": dz, "dxy": dxy, "still": False}
-            return False
-        moved_r = float(np.max([np.linalg.norm(h[1] - old[1]) for h in self._history if h[0] >= old[0]]))
-        moved_l = float(np.max([np.linalg.norm(h[2] - old[2]) for h in self._history if h[0] >= old[0]]))
-        still = moved_r <= p.still_speed * span and moved_l <= p.still_speed * span
-        self.last = {"dz": dz, "dxy": dxy, "still": still}
-        return still and -p.drop_max <= dz <= -p.drop_min and dxy <= p.reach_xy
+        still = False
+        if old is not None and span >= p.still_s * 0.9:
+            moved_r = float(np.max([np.linalg.norm(h[1] - old[1]) for h in self._history if h[0] >= old[0]]))
+            moved_l = float(np.max([np.linalg.norm(h[2] - old[2]) for h in self._history if h[0] >= old[0]]))
+            still = moved_r <= p.still_speed * span and moved_l <= p.still_speed * span
+        # The press starts once both hands are still at the press point, and lasts
+        # while the right hand stays there (it may rub the patch on meanwhile).
+        if at_press and still and self._pressed_since is None:
+            self._pressed_since = now
+        held = 0.0 if self._pressed_since is None else now - self._pressed_since
+        self.last = {"dz": dz, "dxy": dxy, "still": still, "held_s": round(held, 1)}
+        return self._pressed_since is not None and held >= p.hold_s
 
 
 @dataclass

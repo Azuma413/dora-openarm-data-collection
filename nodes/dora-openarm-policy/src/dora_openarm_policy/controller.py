@@ -13,6 +13,10 @@ Modes:
   Until the first chunk arrives the arms hold there.
 * ``stopped`` -- hold the gate's command as it was when Stop was pressed (not the
   last target, which the gate may still be catching up with).
+* ``retreating`` -- ease in joint space from the gate's command to a given pose (the
+  left hand off the back, the right arm back where the episode started), at
+  ``return_speed``, then hold there as ``stopped`` (reason ``retreated``): the node
+  starts the policy again from there (intervention, recovery).
 * ``returning`` -- ease in joint space from the gate's command to the IK's current
   output (where the clutch holds the arms), at ``return_speed`` rad/s for the
   joint that moves most, then back to passthrough. The gate sees no jump at the
@@ -34,6 +38,8 @@ PASSTHROUGH = "passthrough"
 RUNNING = "running"
 STOPPED = "stopped"
 RETURNING = "returning"
+RETREATING = "retreating"
+RETREATED = "retreated"
 
 
 @dataclass(frozen=True)
@@ -86,6 +92,11 @@ class Controller:
         self._ret_t = 0.0
         self._ret_s = 0.0
         self.after_return: str | None = None
+        # retreating
+        self._ret_to: np.ndarray | None = None
+        # running: a correction of the policy's targets on every tick (the left arm's
+        # press into the back), q16 -> q16.
+        self.adjust = None
         # Playback speed of the chunks: 0.5 runs a 1 s chunk over 2 s (same path,
         # half the speed). Changed live with set_speed.
         self.speed = 1.0
@@ -97,6 +108,10 @@ class Controller:
 
     def on_cmd(self, side: str, q: np.ndarray) -> None:
         self.cmd[side] = np.asarray(q, np.float64)[:DOF].copy()
+
+    def command16(self) -> np.ndarray | None:
+        """The gate's latest command (both arms), else the last target sent."""
+        return self._command16()
 
     def _command16(self) -> np.ndarray | None:
         if all(s in self.cmd for s in SIDES):
@@ -156,6 +171,26 @@ class Controller:
         move = max(move, float(np.max(np.abs(target[DOF : 2 * DOF - 1] - here[DOF : 2 * DOF - 1]))))
         self._ret_s = max(self.params.min_return_s, move / self.params.return_speed)
         self.after_return = then
+        return None
+
+    def retreat(self, now: float, target16: np.ndarray, reason: str) -> str | None:
+        """Ease to ``target16`` (both arms, grippers as they are), then hold there."""
+        here = self._command16()
+        if here is None:
+            return "the gate has not sent a command yet"
+        target = np.asarray(target16, np.float64).copy()
+        target[[GRIPPER_R, GRIPPER_L]] = here[[GRIPPER_R, GRIPPER_L]]
+        self.run_id += 1
+        self.mode = RETREATING
+        self.reason = reason
+        self._chunk = None
+        self._ret_from = here
+        self._ret_to = target
+        self._ret_t = now
+        joints = np.r_[0 : DOF - 1, DOF : 2 * DOF - 1]
+        move = float(np.max(np.abs(target[joints] - here[joints])))
+        self._ret_s = max(self.params.min_return_s, move / self.params.return_speed)
+        self.after_return = None
         return None
 
     def to_passthrough(self) -> None:
@@ -235,6 +270,16 @@ class Controller:
             return None
         if self.mode == RUNNING:
             out = self._running_target(now)
+            if self.adjust is not None:
+                out = self.adjust(out, now)
+        elif self.mode == RETREATING:
+            assert self._ret_from is not None and self._ret_to is not None
+            a = _smooth((now - self._ret_t) / self._ret_s)
+            out = (1.0 - a) * self._ret_from + a * self._ret_to
+            if a >= 1.0:
+                self.mode = STOPPED
+                self.reason = RETREATED
+                self._hold = out.copy()
         elif self.mode == STOPPED:
             if self._hold is None:
                 return None

@@ -109,6 +109,8 @@ nodes:
       camera_head_right: robot/camera_head_right
       # The policy leader's second camera.
       camera_wrist_right: robot/camera_wrist_right
+      # The policy leader's head depth (PLACE_GUIDE / RIGHT_START).
+      camera_head_depth: robot/camera_head_depth
       command: ui/command
       state_right: robot/state_right
       state_left: robot/state_left

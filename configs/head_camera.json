@@ -1,0 +1,31 @@
+{
+ "_comment": "ZED Mini left camera (x right, y down, z forward) in arm_origin (x forward, y left, z up), metres. 2026-12-15, from the mount: the ZED sits on the pedestal column at the robot's centre line, looking straight ahead (optical axis in the forward-vertical plane), so the left lens is 3.15 cm left of centre; its tilt from the ZED's accelerometer (29.2 deg below the horizon, roll -0.5 deg). Forward position and height (3 cm, 14 cm) fitted on the robot runs of 2026-12-14 (silhouettes of the MJCF arms posed by the measured joints against the arm pixels of the head depth, both ways). Earlier values: out/calib-backup/. Redo it when the head camera is moved.",
+ "rot_cam_to_arm": [
+  [
+   0.004257324633698759,
+   -0.48784108293779826,
+   0.8729220772698097
+  ],
+  [
+   -0.9999619230641712,
+   -0.008726535498373935,
+   0.0
+  ],
+  [
+   0.00761758549460931,
+   -0.87288883907189,
+   -0.48785965913873275
+  ]
+ ],
+ "pos_cam_in_arm": [
+  0.03,
+  0.0315,
+  0.14
+ ],
+ "intrinsics": {
+  "fx": 759.771,
+  "fy": 759.771,
+  "cx": 623.514,
+  "cy": 365.401
+ }
+}

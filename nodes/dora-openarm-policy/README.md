@@ -68,7 +68,7 @@ lets it play the replies). Speak or type:
    played (or once the intro is done, if it is not yet).
 2. **Corrections.** While the policy runs, **any voice stops the robot at once**.
    The browser detects speech locally, from the level against the room's noise,
-   and sends `voice_stop` before anything goes to OpenAI. The utterance is then
+   and sends `voice_stop` before anything is transcribed. The utterance is then
    transcribed, and the VLM picks one of:
    - **adjust** ("もっと上", "少し右"): move the bbox by whole steps (`step_px`), its
      center kept within the presets' extent plus `margin_px`, reply, restart.
@@ -90,10 +90,35 @@ directions from the person's orientation in the picture.
 
 | Variable | Default | |
 |---|---|---|
-| `OPENAI_API_KEY` | in `.env` at the repository root (see `.env.example`) | without it the dialogue is off and the UI says so |
-| `VLM_MODEL` | `gpt-6.2-sol` | Responses API, JSON schema output, image input |
-| `STT_MODEL` | `gpt-4o-transcribe` | |
-| `TTS_MODEL` / `TTS_VOICE` | `gpt-4o-mini-tts` / `alloy` | |
+| `VLM_MODEL` | `gpt-6.2-sol` | on your ChatGPT plan (Sign in with ChatGPT), Responses API, image input |
+| `STT_MODEL` | `openai/whisper-large-v3-turbo` | speech recognition on this PC's GPU (1.6 GB) |
+| `VOICEVOX_URL` / `VOICEVOX_SPEAKER` | `http://127.0.0.1:50021` / 14 (冥鳴ひまり) | speech, a local VOICEVOX engine |
+
+**Where each part runs.** The decisions (where to put the patch, how to move it)
+run on the signed-in user's ChatGPT plan through Sign in with ChatGPT
+(`chatgpt.py`, no API key): sign in once with `scripts/chatgpt-login`, which opens
+the browser on this PC. That route allows only the Responses API: OpenAI's
+documentation lists audio input, transcription and speech as unsupported on it.
+So speech recognition runs here, Whisper large-v3-turbo on the GPU (~35 ms per
+utterance), and the replies are spoken by a VOICEVOX engine in docker on the CPU
+(~0.2-0.5 s per sentence); `scripts/voice` starts the engine if it is not running.
+On 24 commands synthesized in three voices Whisper got 21 word for word; the rest
+were 「もう少し下」 heard as 「もう少しした」, which the instructions tell the model
+about. VOICEVOX 0.26 misreads 少し上 and 肩甲骨; the replies are respelled for it.
+If the plan route refuses JSON-schema output, the backend asks for JSON in the
+text instead (once found out, for the rest of the session).
+
+**Only speech is transcribed.** Whisper writes text for sounds that are not speech:
+a 1.7 s thump below 200 Hz before the microphone was muted came out as
+「ご視聴ありがとうございました」, as confident as real speech, with Whisper's own
+no-speech probability at 0.000. Each utterance therefore goes through Silero VAD
+first (a trained speech detector, CPU, ~10 ms): without speech it is dropped (and
+if it stopped the robot, the robot carries on); otherwise only the speech spans,
+0.5 s around each, go to Whisper. On the 2026-12-15 recording: the thump alone
+dropped, 11/11 utterances exact when speech ran straight into the mute, and with
+cafeteria noise mixed in 33/33 at 10 dB, 27/33 at 5 dB, 12/33 at 0 dB (the same
+as without the gate). Every utterance and what was heard is kept in
+`out/voice-log/` (`VOICE_LOG_DIR`).
 | `PATCH_PRESETS` | `configs/patch_presets.yaml` | |
 
 ### Presets
@@ -158,6 +183,50 @@ inside the release code.
 | `LIFT_AUTO` | on | lift when the right hand holds the patch |
 | `LIFT_HEIGHT` / `LIFT_DURATION` | 0.10 m / 1.0 s | |
 | `LIFT_GUIDANCE` | 0.1 | guidance strength |
+
+## Pressing the patch on, intervention and recovery
+
+`press.py` adds classical control of the left arm on top of the policy.
+
+**Press.** Steering alone did not press the patch on: in run 20261214-224028 the
+policy, steered at 2.5 cm past the back, commanded the fingertips 0.4 cm past it
+and they stopped 0.1 cm short of it (about 2 N at the left arm's ~340 N/m along
+the back's normal). Once the measured fingertips are within 5 cm of the target
+along the back and 4 cm of its plane, every running target of the left arm is
+shifted along the normal into the back (a translation of the hand, by inverse
+kinematics), and the depth is regulated until the gate's command is
+`PRESS_GAP_M` past the measured fingertips: the joint impedance then pushes with
+about stiffness x gap. The fingertips count as on the back when that gap is open
+(0.8 cm or more) and they are still. In free air the gap stays at 0.1-0.4 cm, so a
+hand hovering in front of the back is not taken as touching. The press is released
+when the left-arm lift starts.
+
+**Intervention.** Until the right hand has held the patch, a new bbox (dragged in
+the UI, or from the voice dialogue) makes the left fingertips retreat until they
+are `RETREAT_M` off the back, along its normal with the hand's orientation kept.
+If the right arm has moved more than 2 cm from where the episode started, it goes
+back there. The policy then runs again, aiming at the new bbox. A bbox changed
+while stopped is taken the same way on Start. Once the right hand has held the
+patch, a new bbox is refused and the voice says so.
+
+**Recovery.** Until then, a placement that fails makes the same retreat and retry:
+the fingertips stopped on the back more than 5 cm from the target (where the
+patch went on right they were 3.1-3.8 cm from it), or the wrist stalled away
+from the target (moved under 1.5 cm in 4 s). After `RECOVER_MAX` retries the arms
+go back and the episode ends as `fail`. Over the recorded runs this flags the four
+failed ones (stopped 5.6-13.6 cm off the target, or stalled 11.8 cm off it) at
+8-14 s, and none of the three where the patch went on.
+
+The target for a retry is made from the head depth as it was at the episode's
+Start, before the arms were in front of the back.
+
+| Variable | Default | |
+|---|---|---|
+| `PLACE_PRESS` | on | press the left fingertips into the back |
+| `PRESS_GAP_M` | 0.015 | command past the blocked fingertips, m (~5 N) |
+| `RECOVER` | on | retreat and retry failed placements |
+| `RECOVER_MAX` | 2 | retries per episode |
+| `RETREAT_M` | 0.08 | how far off the back the left fingertips retreat, m |
 
 ## pi0.5
 

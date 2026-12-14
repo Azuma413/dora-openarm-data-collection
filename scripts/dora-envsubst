@@ -73,6 +73,35 @@ def find_dataflow(args: list[str]) -> int:
     raise SystemExit("dora-envsubst: no dataflow .yml/.yaml file is given")
 
 
+def load_dotenv(path: Path) -> None:
+    """KEY=VALUE lines of `path` into os.environ where the variable is unset or empty.
+
+    The same rules as scripts/lib/preflight.sh and the policy node: comments
+    (#), blank lines, `export KEY=...` and quoted values are understood;
+    nothing is expanded. A missing file is not an error.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or not re.fullmatch(r"[A-Za-z_]\w*", key):
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        elif " #" in value:
+            value = value.split(" #", 1)[0].rstrip()
+        if not os.environ.get(key):
+            os.environ[key] = value
+
+
 def main() -> None:
     """Expand the dataflow and replace this process with dora."""
     args = sys.argv[1:]
@@ -82,6 +111,10 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(1)
+
+    # .env at the repository root, so variables kept there (camera paths,
+    # POLICY, ...) reach the dataflow without exporting them first.
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
     index = find_dataflow(args)
     dataflow = Path(args[index])

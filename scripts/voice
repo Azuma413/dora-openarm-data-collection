@@ -6,8 +6,9 @@
 #   NO_BROWSER=1 scripts/voice          # don't open the browser
 #
 # It checks the robot (scripts/lib/preflight.sh: can0/can1 up, brought up with
-# sudo if not; no dataflow already running; the cameras), the OpenAI key in .env
-# and the microphone, starts dataflow.yaml with LEADER=policy, and once the
+# sudo if not; no dataflow already running; the cameras), the ChatGPT sign-in
+# (scripts/chatgpt-login), the VOICEVOX engine (started in docker if it is not
+# running) and the microphone, starts dataflow.yaml with LEADER=policy, and once the
 # policy UI answers opens it in the browser listening already
 # (http://localhost:8010/?voice=1). The first time the browser asks to use the
 # microphone; allow it. If it says so, click the page once to start the audio.
@@ -32,12 +33,13 @@ port="${POLICY_UI_PORT:-8010}"
 }
 . scripts/lib/preflight.sh
 
-# The voice assistant needs the key (the node reads .env itself; this only warns).
-if [ -n "${OPENAI_API_KEY:-}" ] || grep -qE '^\s*(export\s+)?OPENAI_API_KEY=.+' .env 2>/dev/null; then
-  preflight_say "OpenAI key ok"
+# The voice assistant's decisions run on the user's ChatGPT plan (signed in once).
+if who=$(.venv-policy/bin/python -m dora_openarm_policy.chatgpt status 2>/dev/null); then
+  preflight_say "ChatGPT: $who"
 else
-  preflight_fail "no OPENAI_API_KEY in .env (see .env.example): the voice dialogue would be off"
+  preflight_fail "not signed in with ChatGPT: run scripts/chatgpt-login (once; it opens the browser)"
 fi
+preflight_voicevox
 if command -v wpctl >/dev/null && ! wpctl inspect @DEFAULT_AUDIO_SOURCE@ >/dev/null 2>&1; then
   preflight_fail "no microphone (no default audio source); plug it in"
 fi

@@ -15,6 +15,8 @@ Inputs:
   state_right/left          STATE8 measured joints (policy state; start_epoch)
   camera_head_left          JPEG, ZED left (policy input, UI view)
   camera_wrist_right        JPEG (policy input)
+  camera_head_depth         16-bit PNG, mm, aligned with head_left (PLACE_GUIDE /
+                            RIGHT_START: the bbox projected onto the back, place.py)
   command                   ui/command; "success"/"fail"/"cancel" while the policy
                             has the arms first ease them back, then go to the clutch
   gate_state, clutch_state  JSON, shown in the UI and checked before/while running
@@ -50,6 +52,8 @@ import pyarrow as pa
 from dora_openarm_policy import web
 from dora_openarm_policy.controller import (
     PASSTHROUGH,
+    RETREATED,
+    RETREATING,
     RUNNING,
     SIDES,
     STOPPED,
@@ -58,15 +62,74 @@ from dora_openarm_policy.controller import (
 )
 from dora_openarm_policy.diagnostics import StallMonitor
 from dora_openarm_policy.lift import LiftParams, LiftPlan, PressDetector, lift_reward
+from dora_openarm_policy.place import (
+    FINGERTIP_LOCAL,
+    PRESS_OFFSET,
+    ContactDetector,
+    HeadCamera,
+    PlaceParams,
+    PlaceTarget,
+    RightStartParams,
+    RightStartPlan,
+    aligned_previous,
+    combine,
+    consistency_reward,
+    make_target,
+    place_reward,
+    right_start_reward,
+    stroke_reward,
+)
 from dora_openarm_policy.model import BBOX_REF, decode_image
+from dora_openarm_policy.press import FailureDetector, PressControl, PressParams, retreat_target
+from dora_openarm_policy.runlog import RunLog
 
 QPOS_TYPE = pa.struct({"qpos": pa.list_(pa.float32())})
+def smooth_steered(chunk: np.ndarray, sigma_steps: float = 3.0) -> np.ndarray:
+    """A steered chunk with its arm joints low-passed along time (Gaussian, sigma 0.1 s).
+
+    Steering leaves small wiggles a few steps long in the chunks: on the robot the left
+    arm's commands shook about twice as much as unsteered (0.41-0.50 vs 0.13-0.15 deg
+    of sub-0.2 s motion); this brings them back to 0.16 deg (recorded chunks replayed).
+    The grippers are left as they are."""
+    from scipy.ndimage import gaussian_filter1d
+
+    out = np.array(chunk, dtype=np.float64, copy=True)
+    arms = np.r_[0:7, 8:15]
+    out[:, arms] = gaussian_filter1d(out[:, arms], sigma_steps, axis=0, mode="nearest")
+    return out
+
+
+# Steered chunks leave the first steps (being played while the next is computed) alone
+# and pull harder toward the end, as the left arm's placement does.
+PLACE_WEIGHTS = np.r_[np.zeros(15), np.linspace(0.2, 1.0, 15)]
+STROKE_WEIGHTS = np.r_[np.zeros(10), np.linspace(0.2, 1.0, 20)]
 EPISODE_END_COMMANDS = frozenset({"success", "fail", "cancel"})
 CAMERAS = {"camera_head_left": "head_left", "camera_wrist_right": "wrist_right"}
+# Not a policy input: only the placement guidance reads it, so the policy starts without it.
+DEPTH_INPUT = "camera_head_depth"
 # Clutch states in which the intro still has the arm.
 INTRO_STATES = frozenset({"setup", "waiting"})
 # How long after the intro ends or the arms stop head_left is frozen for the UI.
 SNAPSHOT_SETTLE_S = 0.5
+# The back's normal (toward the robot, arm_origin) when no target was made: the one
+# the head depth gave at the mannequin's back (run 20261214-224028).
+DEFAULT_BACK_NORMAL = np.array([-0.86, 0.02, 0.51]) / np.linalg.norm([-0.86, 0.02, 0.51])
+# The right arm goes back to where the episode started before a retry if its wrist is
+# farther than this from there.
+RIGHT_HOME_M = 0.02
+
+
+def load_left_limits(path: str, margin: float = 0.05) -> tuple[np.ndarray, np.ndarray] | None:
+    """The left arm's J1-J7 range from the gate's joint_limits.yaml, ``margin`` inside
+    (the gate's limit_margin), or None without the file."""
+    try:
+        import yaml
+
+        with open(path, encoding="utf-8") as f:
+            ranges = np.asarray(yaml.safe_load(f)["joint_limits"]["left"], float)[:7]
+    except Exception:  # noqa: BLE001 - the gate still clamps; the IK just does not know
+        return None
+    return ranges[:, 0] + margin, ranges[:, 1] - margin
 
 
 POLICY_NAMES = {"small_flow": "small flow", "molmoact2": "MolmoAct2", "pi05": "pi0.5"}
@@ -152,6 +215,35 @@ class PolicyNode:
         self.lift_last: dict | None = None
         self.wrists: dict[str, np.ndarray] | None = None
         self._wrists_t = 0.0
+        # Placing the patch at the bbox and starting the right arm once it is placed
+        # (place.py, VLS). The target is made from the head depth when a run starts.
+        self.place_params = PlaceParams(guidance=args.place_guidance, top_frac=args.place_top_frac)
+        self.right_params = RightStartParams(guidance=args.right_start_guidance)
+        self.head_cam: HeadCamera | None = None
+        if args.place_guide or args.right_start:
+            try:
+                self.head_cam = HeadCamera.load(Path(args.head_camera))
+            except Exception as error:  # noqa: BLE001 - both guidances off, the policy runs as before
+                self.log(f"placement and right start off: no head camera pose ({type(error).__name__}: {error})")
+        self.depth_meta: dict = {}
+        self.place_target: PlaceTarget | None = None
+        self.place_error: str | None = None
+        self._place_tried = 0.0
+        self.contact = ContactDetector(self.place_params)
+        self.contact_at: float | None = None  # when the left fingertips reached the back, this run
+        self.place_lined = False  # lined up in front of the target: now press it
+        # Where the left fingertips touched the back (the patch's top edge): the right
+        # hand's strokes are kept below it (stroke_reward).
+        self.patch_anchor: np.ndarray | None = None
+        self._lift_t0: float | None = None  # when this run's left-arm lift started
+        self._auto_ended = False
+        self._touch_since: float | None = None  # on the back (before lining up) since
+        self.right_plan: RightStartPlan | None = None
+        self.right_run: int | None = None
+        self.right_last: dict | None = None
+        # The last chunk sent and its observation time: steering keeps the next one on it.
+        self._prev_chunk: np.ndarray | None = None
+        self._prev_t: float | None = None
         self._replan_now = threading.Event()
         self.policy = None
         self.policy_error: str | None = None
@@ -166,12 +258,38 @@ class PolicyNode:
         # (when, label): freeze head_left for the UI then, once the arms have settled.
         self._snapshot_due: tuple[float, str] | None = None
         self.snapshot: dict[str, Any] | None = None
+        # Every run is recorded (runlog.py): images, depth, chunks, joints, torques.
+        self.runlog = RunLog(Path(args.run_log_dir), enabled=args.run_log)
+        self._steer_kind: str | None = None
+        # The left arm's press into the back (press.py), added to every running target.
+        self.press_ctl = PressControl(PressParams(gap_m=args.press_gap))
+        self.ctl.adjust = self._adjust
+        # Before the right hand presses: placement failures, and the retreat-and-retry
+        # that both they and a changed bbox (intervention) lead to.
+        self.failure = FailureDetector()
+        self.left_limits = load_left_limits(args.joint_limits)
+        self._episode = False  # from Start after the intro until back with the clutch
+        self._episode_pressed = False  # the right hand has held the patch this episode
+        self._episode_home: np.ndarray | None = None  # the gate's command at the episode's Start
+        self._episode_depth: tuple | None = None  # (head depth, its metadata) at that Start
+        self._recoveries = 0
+        self._start_after_retreat = False
+        self._retreat_on_start: str | None = None  # a bbox changed while stopped
+        self.recovery_last: dict | None = None
+        # For the UI: the current chunk's fingertip path on head_left, and the left
+        # press's force over the last 30 s (10 Hz).
+        self._viz_traj: dict | None = None
+        self._force_hist: collections.deque = collections.deque(maxlen=300)
+        self._force_t0 = time.monotonic()
 
     # -- logging ------------------------------------------------------------
 
     def log(self, message: str) -> None:
         self._print(f"[dora-openarm-policy] {message}")
         self._log_lines.append(time.strftime("%H:%M:%S ") + message)
+        runlog = getattr(self, "runlog", None)
+        if runlog is not None:
+            runlog.event(message)
 
     # -- policy loading and inference (threads) -----------------------------
 
@@ -284,10 +402,14 @@ class PolicyNode:
                 bbox_px = self._bbox_px(bbox)
                 if due:
                     self._replan_now.clear()
-                steer = self._lift_steering(t_obs) if due else {}
+                    if run_id != last_run:
+                        self._prev_chunk, self._prev_t = None, None
+                steer = self._steering(t_obs) if due else {}
                 if getattr(self.policy, "uses_history", False):
                     steer["t_obs"] = t_obs
                 chunk = self.policy.predict(head, wrist, state16, bbox_px, seed=self.args.seed, **steer)
+                if "reward" in steer:
+                    chunk = smooth_steered(chunk)
             except Exception as error:  # noqa: BLE001 - reported, and the policy stops
                 traceback.print_exc()
                 self._test.clear()
@@ -299,11 +421,35 @@ class PolicyNode:
             if due:
                 self.results.put(("chunk", chunk, t_obs, run_id, info))
                 last_run, last_obs = run_id, t_obs
+                self._prev_chunk, self._prev_t = np.asarray(chunk, np.float64), t_obs
+                self._record_inference(run_id, t_obs, state16, chunk, bbox_px, info, head_cam, wrist_cam)
             else:
                 self._test.clear()
                 self.results.put(("test", info))
             self._store_view(head, wrist, bbox_px)
             last_preview = time.monotonic()
+
+    def _record_inference(self, run_id, t_obs, state16, chunk, bbox_px, info, head_cam, wrist_cam) -> None:
+        with self.lock:
+            depth = self.cams.get("head_depth")
+        jpeg = lambda c: c.data if c is not None and str(c.encoding).lower() in ("jpeg", "jpg") else None  # noqa: E731
+        self.runlog.inference(
+            {
+                "t": round(t_obs, 4),
+                "run": run_id,
+                "state": np.round(np.asarray(state16, float), 5).tolist(),
+                "chunk": np.round(np.asarray(chunk, float), 5).tolist(),
+                "bbox_px": [round(float(v), 1) for v in bbox_px],
+                "steer": self._steer_kind,
+                "contact": self.contact_at is not None,
+                "lined_up": self.place_lined,
+                "image_age_s": round(t_obs - min(head_cam.t, wrist_cam.t), 4),
+                **info,
+            },
+            jpeg(head_cam),
+            jpeg(wrist_cam),
+            depth.data if depth is not None else None,
+        )
 
     @staticmethod
     def _chunk_info(chunk: np.ndarray, state16: np.ndarray, latency: float, image_age: float) -> dict:
@@ -380,6 +526,8 @@ class PolicyNode:
             self._on_state(input_id.removeprefix("state_"), value, metadata, now)
         elif input_id in CAMERAS:
             self._on_camera(CAMERAS[input_id], value, metadata, now)
+        elif input_id == DEPTH_INPUT:
+            self._on_camera("head_depth", value, metadata, now)
         elif input_id == "gate_state":
             self.gate_state = _json(value) or self.gate_state
         elif input_id == "clutch_state":
@@ -433,6 +581,10 @@ class PolicyNode:
         cam = _Camera(data, encoding, metadata.get("width"), metadata.get("height"), now)
         with self.lock:
             self.cams[name] = cam
+            if name == "head_depth":
+                self.depth_meta = dict(metadata)
+        if name == "head_depth":
+            return
         if name == "head_left":
             if encoding.lower() in ("jpeg", "jpg"):
                 self.shared.put_head(data)
@@ -473,8 +625,23 @@ class PolicyNode:
             if why:
                 self.ctl.stop(now, why)
                 self.log(f"stopped: {why}")
+            else:
+                self._auto_end(now)
+        elif self.ctl.mode == RETREATING:
+            why = self._why_stop_arms(now)
+            if why:
+                self.ctl.stop(now, why)
+                self._start_after_retreat = False
+                self.log(f"stopped while retreating: {why}")
         before = self.ctl.mode
         out = self.ctl.step(now)
+        if self.ctl.mode == STOPPED and self.ctl.reason == RETREATED and before == RETREATING:
+            self.log("retreat done")
+            if self._start_after_retreat:
+                self._start_after_retreat = False
+                self._start_policy(now)
+                if self.ctl.mode == RUNNING:
+                    out = self.ctl.step(now)
         if out is not None:
             metadata = {"timestamp": time.time_ns()}
             for side in SIDES:
@@ -482,6 +649,16 @@ class PolicyNode:
         if self.ctl.mode == RUNNING and out is not None:
             for side in SIDES:
                 self.stall.on_target(side, now, out[side])
+            with self.lock:
+                measured = [self.state.get(side) for side in SIDES]
+            if all(m is not None for m in measured):
+                torque = [self.state_extra.get(side, (None, None))[1] for side in SIDES]
+                self.runlog.joints(
+                    now,
+                    np.concatenate([m[0][:8] for m in measured]),
+                    None if any(t is None for t in torque) else np.concatenate(torque),
+                    np.concatenate([np.asarray(out[side])[:8] for side in SIDES]),
+                )
             if now - self._diag_t >= 1.0:
                 self._diag_t = now
                 self._sample_stall(now)
@@ -533,7 +710,13 @@ class PolicyNode:
             self.lift_plan = None
         if self.ctl.mode != RUNNING:
             return
+        self._watch_place(now)
+        if self.ctl.mode != RUNNING:
+            return  # the placement started a retreat
         pressed = self.press.update(now, self.wrists["right"], self.wrists["left"])
+        if pressed and not self._episode_pressed:
+            self._episode_pressed = True
+            self.log("the right hand holds the patch: no more retreat or bbox change this episode")
         if (
             pressed
             and self.lift_auto
@@ -559,6 +742,21 @@ class PolicyNode:
             return
         p = self.lift_params
         self.lift_plan = LiftPlan(now, self.wrists["left"].copy(), p)
+        self._lift_t0 = now
+        self._episode_pressed = True
+        self.press_ctl.release()
+        if self.contact_at is None and self.fk is not None:
+            # The right hand already holds the patch, so it is on the back even though the
+            # fingertips never read as past the depth plane (the back curves away from the
+            # plane fitted at the bbox top). Without this the placement guidance kept pulling
+            # the lifted left arm back to the back against the policy: both arms shook.
+            with self.lock:
+                right, left = self.state.get("right"), self.state.get("left")
+            if right is not None and left is not None:
+                q16 = np.concatenate([right[0][:8], left[0][:8]])
+                self.contact_at = now
+                self.patch_anchor = self.fk.point(q16, "left", FINGERTIP_LOCAL)
+                self.log("left fingertips on the back: taken from the press (not seen past the depth plane)")
         self.lift_run = self.ctl.run_id
         self._replan_now.set()
         self.log(f"left-arm lift: {why}; steering it up {p.height_m * 100:.0f} cm over {p.duration_s:g} s")
@@ -579,7 +777,340 @@ class PolicyNode:
             "refine": p.refine,
         }
 
+    def _start_run_log(self) -> None:
+        with self.lock:
+            bbox = list(self.bbox) if self.bbox else None
+        path = self.runlog.start(
+            self.ctl.run_id,
+            {
+                "policy": self.policy_info,
+                "bbox": bbox,
+                "bbox_px": None if bbox is None else [round(float(v), 1) for v in self._bbox_px(bbox)],
+                "settings": {
+                    k: getattr(self.args, k, None)
+                    for k in ("policy", "execute_steps", "speed", "seed", "flow_steps", "lift_auto", "place_guide",
+                              "place_guidance", "place_top_frac", "right_start", "right_start_guidance", "head_camera",
+                              "stroke_guide", "stroke_guidance", "place_press", "press_gap", "recover", "recover_max", "retreat_m")
+                },
+            },
+        )
+        if path is not None:
+            self.log(f"recording this run to {path}")
+
+    # -- placing the patch at the bbox, then starting the right arm (place.py) ----
+
+    def _make_place_target(self) -> None:
+        """The fingertip target from the latest head depth and bbox (once per run or bbox)."""
+        with self.lock:
+            depth = self.cams.get("head_depth")
+            meta = dict(self.depth_meta)
+            bbox = list(self.bbox) if self.bbox else None
+        if self._episode_depth is not None:
+            # The back as seen at the episode's Start: later (a retry, a new bbox) the
+            # arms are in front of it and their depth would bend the plane fitted in the bbox.
+            depth, meta = self._episode_depth
+        if self.head_cam is None or bbox is None:
+            return
+        if depth is None:
+            error = "no head depth (camera_head_depth)"
+            if error != self.place_error:
+                self.log(f"placement: {error}")
+            self.place_error = error
+            return
+        try:
+            d = cv2.imdecode(np.frombuffer(depth.data, np.uint8), cv2.IMREAD_UNCHANGED)
+            if d is None or d.dtype != np.uint16:
+                raise ValueError(f"not a 16-bit depth image ({depth.encoding})")
+            cam = self.head_cam.with_intrinsics(meta)
+            target = make_target(d, self._bbox_px(bbox), cam, self.place_params)
+            error = None if target is not None else "no depth on the back inside the bbox"
+        except Exception as e:  # noqa: BLE001 - reported; the policy runs unguided
+            target, error = None, f"{type(e).__name__}: {e}"
+        if target is None:
+            if error != self.place_error:
+                self.log(f"placement: {error}")
+            self.place_error = error
+            return
+        self.place_target, self.place_error = target, None
+        x, y, z = (target.point * 100).round(1)
+        self.log(f"placement: fingertip target ({x}, {y}, {z}) cm in arm_origin, {target.cam_point[2] * 100:.0f} cm from the camera")
+
+    def _watch_place(self, now: float) -> None:
+        """While running (up to 50 Hz): the target, the contact, the right arm's start."""
+        if self.fk is None or self.wrists is None or not (self.args.place_guide or self.args.right_start):
+            return
+        bbox_px = tuple(float(v) for v in self._bbox_px(self.bbox)) if self.bbox else None
+        stale = self.place_target is None or (bbox_px is not None and self.place_target.bbox_px != bbox_px)
+        if stale and now - self._place_tried >= 1.0:
+            self._place_tried = now
+            self._make_place_target()
+        target = self.place_target
+        if target is None:
+            return
+        with self.lock:
+            right, left = self.state.get("right"), self.state.get("left")
+        q16 = np.concatenate([right[0][:8], left[0][:8]])
+        tip = self.fk.point(q16, "left", FINGERTIP_LOCAL)
+        touched = self.contact.update(now, tip, self.wrists["left"], target)
+        if self.args.place_press:
+            command = self.ctl.command16()
+            tip_cmd = None if command is None else self.fk.point(command, "left", FINGERTIP_LOCAL)
+            allow = self.args.place_guide and self.contact_at is None and self._lift_t0 is None
+            was = self.press_ctl.engaged
+            blocked = self.press_ctl.update(now, target, tip, tip_cmd, self.wrists["left"], allow)
+            if self.press_ctl.engaged and not was:
+                a, o = target.distances(tip)
+                self.log(f"left press: pressing the fingertips into the back ({a * 100:.1f} cm from the target, {o * 100:+.1f} cm off it)")
+            # Blocked by the back: the command is well past the fingertips and they are still.
+            touched = touched or blocked
+        along, _ = target.distances(tip)
+        if not self.place_lined and along <= self.place_params.align_m:
+            self.place_lined = True
+            self.log(f"placement: lined up {along * 100:.1f} cm from the target; pressing it")
+        self._touch_since = (self._touch_since or now) if touched else None
+        if self.args.place_guide and not self.place_lined:
+            # Touching before lining up: wait for the line-up, but not for good.
+            touched = touched and now - self._touch_since >= self.place_params.unaligned_contact_s
+        if self.contact_at is None and touched and now - self._run_started > 1.0:
+            self.contact_at = now
+            self.patch_anchor = tip.copy()
+            c = self.contact.last
+            ps = self.press_ctl.status()
+            self.log(
+                f"left fingertips on the back: {c['along_cm']} cm from the target along it, {c['out_cm']:+} cm off it"
+                + (f"; pressed {ps['depth_cm']} cm in, command {ps['gap_cm']} cm past them (~{ps['force_n']} N)" if ps["engaged"] else "")
+            )
+            if self.args.right_start and self.right_run != self.ctl.run_id:
+                self.right_plan = RightStartPlan(
+                    now, self.wrists["right"].copy(), self.wrists["left"] + PRESS_OFFSET, self.right_params
+                )
+                self.right_run = self.ctl.run_id
+                self._replan_now.set()
+                dist = np.linalg.norm(self.right_plan.goal - self.right_plan.start)
+                self.log(f"right arm start: steering it {dist * 100:.0f} cm to the press point over {self.right_params.duration_s:g} s")
+        plan = self.right_plan
+        if plan is not None:
+            left_cm = float(np.linalg.norm(self.wrists["right"] - plan.goal))
+            if left_cm <= plan.params.done_m or now > plan.t0 + plan.params.duration_s + 1.0:
+                moved = float(np.linalg.norm(self.wrists["right"] - plan.start))
+                self.right_last = {"moved_cm": round(moved * 100, 1), "to_go_cm": round(left_cm * 100, 1)}
+                self.log(f"right arm start done: moved {moved * 100:.1f} cm, {left_cm * 100:.1f} cm from the press point")
+                self.right_plan = None
+        if self.args.recover and not self._episode_pressed and self._lift_t0 is None:
+            why = self.failure.update(
+                now, now - self._run_started, tip, self.wrists["left"], target,
+                contact=self.contact_at is not None, pressing=self.press_ctl.engaged,
+            )
+            if why is not None:
+                self._recover(now, why)
+
+    def _auto_end(self, now: float) -> None:
+        """Back to where Start was pressed once the patch has had its time (AUTO_END).
+
+        In the demonstrations the episode ended within 15.8 s of the left lift (90 %,
+        median 11.1) and within 25.8 s of the press (90 %): the policy instead kept
+        stroking the patch."""
+        if not self.args.auto_end or self._auto_ended or self.ctl.mode != RUNNING:
+            return
+        if self._lift_t0 is not None:
+            base, wait, what = self._lift_t0, self.args.auto_end_after_lift, "the left-arm lift"
+        elif self.contact_at is not None:
+            base, wait, what = self.contact_at, self.args.auto_end_after_contact, "the patch went on"
+        else:
+            # Neither seen: the demonstrations all ended within 56 s, 90 % within 42 s.
+            base, wait, what = self._run_started, self.args.auto_end_max, "Start"
+        if now - base < wait:
+            return
+        self._auto_ended = True
+        why = self.ctl.go_back(now, then="success")
+        self.log(f"episode end: {wait:g} s after {what}; easing back" + ("" if why is None else f" ({why})"))
+        if why is not None:
+            self._clutch("success")
+
+    # -- pressing, retreating and retrying (press.py) ---------------------------
+
+    def _adjust(self, q16: np.ndarray, now: float) -> np.ndarray:
+        """Every running target: the left arm's press into the back added."""
+        if self.fk is None or not self.args.place_press:
+            return q16
+        return self.press_ctl.apply(self.fk, q16, now)
+
+    def _recover(self, now: float, why: str) -> None:
+        """A placement failure before the right hand pressed: retreat and try again, or
+        end the episode once the retries are used up."""
+        self.recovery_last = {"why": why, "attempt": self._recoveries + 1, "max": self.args.recover_max}
+        if self._recoveries >= self.args.recover_max:
+            self.log(f"placement failed ({why}); {self.args.recover_max} retries used: ending the episode")
+            self._auto_ended = True
+            back = self.ctl.go_back(now, then="fail")
+            if back is not None:
+                self.ctl.stop(now, f"placement failed: {why}")
+                self.log(f"stopped: cannot go back ({back})")
+            return
+        self._recoveries += 1
+        self._begin_retreat(now, f"recovery {self._recoveries}/{self.args.recover_max}: {why}", restart=True)
+
+    def _begin_retreat(self, now: float, reason: str, restart: bool) -> bool:
+        """Ease the left fingertips off the back along its normal (to retreat_m off it)
+        and the right arm back to where the episode started, then (``restart``) run the
+        policy again from there, aiming at the bbox as it is then."""
+        command = self.ctl.command16()
+        if self.fk is None or command is None:
+            self.log(f"cannot retreat ({reason}): {'no forward kinematics' if self.fk is None else 'no command yet'}")
+            return False
+        target = self.place_target
+        normal = DEFAULT_BACK_NORMAL if target is None else target.normal
+        tip = self.fk.point(command, "left", FINGERTIP_LOCAL)
+        out = 0.0 if target is None else target.distances(tip)[1]
+        lower, upper = self.left_limits if self.left_limits is not None else (None, None)
+        goal, move, err = retreat_target(self.fk, command, normal, out, self.args.retreat_m, lower, upper)
+        right_moved = 0.0
+        if self._episode_home is not None:
+            home = self._episode_home
+            right_moved = float(np.linalg.norm(self.fk.wrists(command)["right"] - self.fk.wrists(home)["right"]))
+            if right_moved > RIGHT_HOME_M:
+                goal[0:7] = home[0:7]
+        self.press_ctl.reset()
+        why = self.ctl.retreat(now, goal, reason)
+        if why is not None:
+            self.log(f"cannot retreat ({reason}): {why}")
+            return False
+        self._start_after_retreat = restart
+        self.log(
+            f"retreat ({reason}): left fingertips {move * 100:.1f} cm off the back"
+            + (f" (IK {err * 100:.1f} cm short)" if err > 0.005 else "")
+            + (f", right arm back {right_moved * 100:.0f} cm to the episode's start" if right_moved > RIGHT_HOME_M else "")
+            + f", over {self.ctl._ret_s:.1f} s"
+            + ("; then the policy again" if restart else "")
+        )
+        return True
+
+    def _start_policy(self, now: float) -> None:
+        """Start (the UI, the voice, a retry): a new episode after the intro, else a new
+        run in this one (after retreating first if the bbox changed while stopped)."""
+        if self.ctl.mode == RETREATING:
+            self._start_after_retreat = True
+            self.log("start: once the retreat is over")
+            return
+        if self.ctl.mode == RUNNING:
+            return  # already (e.g. the voice's Start after a bbox that restarted it)
+        if self._retreat_on_start is not None and self.ctl.mode == STOPPED and self._episode:
+            reason, self._retreat_on_start = self._retreat_on_start, None
+            if self._begin_retreat(now, reason, restart=True):
+                return
+        why = self._why_not_start(now)
+        new_episode = self.ctl.mode == PASSTHROUGH
+        if why is None:
+            why = self.ctl.start(now)
+        if why is not None:
+            self.log(f"cannot start: {why}")
+            return
+        self._run_started = now
+        if new_episode:
+            self._episode = True
+            self._episode_pressed = False
+            self._episode_home = self.ctl.command16()
+            with self.lock:
+                depth = self.cams.get("head_depth")
+                meta = dict(self.depth_meta)
+            self._episode_depth = None if depth is None else (depth, meta)
+            self._recoveries = 0
+            self._retreat_on_start = None
+            self.recovery_last = None
+        self.log(f"policy started (run {self.ctl.run_id})")
+
+    def _on_bbox_during_episode(self, now: float, bbox) -> bool:
+        """A bbox from the UI or the voice while an episode is on. False: refused."""
+        if self._episode_pressed:
+            self.log("bbox change refused: the right hand has held the patch (only before that)")
+            return False
+        with self.lock:
+            self.bbox = bbox
+        reason = "intervention: the bbox changed"
+        if self.ctl.mode == RUNNING or (self.ctl.mode == STOPPED and self.ctl.reason == "voice"):
+            # Stopped by a voice (the browser stops the robot at its first sound): the new
+            # bbox is the answer, so it goes on at once, from off the back.
+            self._begin_retreat(now, reason, restart=True)
+        elif self.ctl.mode == STOPPED:
+            self._retreat_on_start = reason
+            self.log("bbox changed while stopped: the left hand retreats from the back on Start, then aims there")
+        return True
+
+    def _stroke_active(self) -> bool:
+        """After this run's left-arm lift is over: the right hand strokes the patch."""
+        return (
+            self.args.stroke_guide
+            and self.patch_anchor is not None
+            and self.place_target is not None
+            and self._lift_t0 is not None
+            and self.lift_plan is None
+        )
+
+    def _steering(self, t_obs: float) -> dict:
+        """predict() arguments for this chunk: the lift, else the right arm's start, else the placement."""
+        steer = self._lift_steering(t_obs)
+        self._steer_kind = "lift" if steer else None
+        if steer or self.fk is None:
+            return steer
+        step_s = 1.0 / (30.0 * max(self.ctl.speed, 0.05))
+        # Every steered chunk also stays on the previous one where they overlap in time.
+        previous = aligned_previous(self._prev_chunk, self._prev_t, t_obs, 30, step_s)
+        keep = consistency_reward(previous) if previous is not None else None
+        plan = self.right_plan
+        if plan is not None:
+            self._steer_kind = "right_start"
+            weights, targets = plan.step_targets(t_obs, 30, step_s)
+            return {
+                "reward": combine(right_start_reward(self.fk, targets, weights), keep),
+                "guidance": plan.params.guidance,
+                "refine": plan.params.refine,
+            }
+        if self._stroke_active():
+            self._steer_kind = "stroke"
+            return {
+                "reward": combine(stroke_reward(self.fk, self.patch_anchor, STROKE_WEIGHTS), keep),
+                "guidance": self.args.stroke_guidance,
+                "refine": 2,
+            }
+        target = self.place_target
+        if self.args.place_guide and target is not None and self.contact_at is None and self._lift_t0 is None:
+            # The chunk's second half, ramping up: where the move ends, not how it starts.
+            weights = PLACE_WEIGHTS
+            self._steer_kind = "place"
+            return {
+                "reward": combine(
+                    place_reward(
+                        self.fk,
+                        target,
+                        weights,
+                        press_m=self.place_params.press_m,
+                        standoff_m=0.0 if self.place_lined else self.place_params.standoff_m,
+                    ),
+                    keep,
+                ),
+                "guidance": self.place_params.guidance,
+                "refine": self.place_params.refine,
+            }
+        return {}
+
     def _mode_changed(self) -> None:
+        previous = self._mode_seen
+        if self.ctl.mode == RUNNING and previous != RUNNING:
+            self._start_run_log()
+        elif previous == RUNNING and self.ctl.mode != RUNNING:
+            self.runlog.stop(
+                {
+                    "end_mode": self.ctl.mode,
+                    "reason": self.ctl.reason,
+                    "place_target_cm": None if self.place_target is None else [round(float(v) * 100, 2) for v in self.place_target.point],
+                    "fingertips": self.contact.last,
+                    "contact": self.contact_at is not None,
+                    "right_last": self.right_last,
+                    "press": self.press_ctl.status(),
+                    "failure": self.failure.last,
+                    "recovery": self.recovery_last,
+                }
+            )
         self.log(f"mode: {self.ctl.mode}")
         if (
             self.ctl.mode == RUNNING
@@ -593,8 +1124,29 @@ class PolicyNode:
             self.stall.reset()
             self.diag = {}
             self.press.reset()
+            # Each run aims again: the target from the depth as the run starts.
+            self.place_target = None
+            self.place_error = None
+            self._place_tried = 0.0
+            self.place_lined = False
+            self._touch_since = None
+            self.patch_anchor = None
+            self._lift_t0 = None
+            self._auto_ended = False
+            self.contact.reset()
+            self.contact_at = None
+            self.failure.reset()
         else:
             self.lift_plan = None
+            self.right_plan = None
+        self.press_ctl.reset()
+        if self.ctl.mode == PASSTHROUGH:
+            # Back with the clutch: the episode is over.
+            self._episode = False
+            self._episode_pressed = False
+            self._episode_depth = None
+            self._retreat_on_start = None
+            self._start_after_retreat = False
         self._mode_seen = self.ctl.mode
         if self.ctl.mode == STOPPED:
             self._snapshot_due = (time.monotonic() + SNAPSHOT_SETTLE_S, "動作完了後")
@@ -632,6 +1184,10 @@ class PolicyNode:
                 self.log(f"playback speed {self.ctl.speed * 100:.0f}%")
                 continue
             if kind == "bbox":
+                if payload is not None and self._episode and self.ctl.mode != PASSTHROUGH:
+                    if self._on_bbox_during_episode(now, payload):
+                        self.log("bbox set: " + ", ".join(f"{v:.0f}" for v in self._bbox_px(payload)) + " (1280x720 px)")
+                    continue
                 with self.lock:
                     self.bbox = payload
                 self.log(
@@ -645,19 +1201,13 @@ class PolicyNode:
                     self.ctl.stop(now, "bbox cleared")
                     self.log("stopped: bbox cleared")
             elif payload in ("stop", "voice_stop"):
-                if self.ctl.mode == RUNNING or self.ctl.mode == "returning":
+                if self.ctl.mode in (RUNNING, "returning", RETREATING):
                     who = "voice" if payload == "voice_stop" else "UI"
                     self.ctl.stop(now, who)
+                    self._start_after_retreat = False
                     self.log(f"stopped by the {who}")
             elif payload == "start":
-                why = self._why_not_start(now)
-                if why is None:
-                    why = self.ctl.start(now)
-                if why is None:
-                    self._run_started = now
-                    self.log(f"policy started (run {self.ctl.run_id})")
-                else:
-                    self.log(f"cannot start: {why}")
+                self._start_policy(now)
             elif payload == "proceed":
                 if self.ctl.mode == PASSTHROUGH:
                     self._clutch("proceed")
@@ -717,6 +1267,7 @@ class PolicyNode:
                 if self.ctl.on_chunk(chunk, t_obs, run_id, now):
                     self.infer.update(info)
                     self.infer["count"] += 1
+                    self._viz_traj = self._chunk_path(chunk)
             elif item[0] == "error":
                 self.infer["error"] = item[1]
                 if self.ctl.mode == RUNNING and item[2] == self.ctl.run_id:
@@ -733,7 +1284,7 @@ class PolicyNode:
             elif item[0] == "test_error":
                 self.log(f"test: {item[1]}")
 
-    def _why_stop(self, now: float) -> str | None:
+    def _why_stop_arms(self, now: float) -> str | None:
         for side in SIDES:
             if self.motor_faults.get(side):
                 return f"{side} arm {', '.join(self.motor_faults[side])}"
@@ -741,6 +1292,12 @@ class PolicyNode:
             gate = self.gate_state.get(side) or {}
             if gate.get("state") not in (None, "engaged"):
                 return f"gate {side}: {gate.get('state')} ({gate.get('reason')})"
+        return None
+
+    def _why_stop(self, now: float) -> str | None:
+        why = self._why_stop_arms(now)
+        if why:
+            return why
         with self.lock:
             cams = dict(self.cams)
             state = dict(self.state)
@@ -765,6 +1322,8 @@ class PolicyNode:
             return "drag a bbox on head_left first"
         if self.ctl.mode == "returning":
             return "the arms are going back"
+        if self.ctl.mode == RETREATING:
+            return None  # Start then runs once the retreat is over
         for side in SIDES:
             if self.motor_faults.get(side):
                 return f"{side} arm {', '.join(self.motor_faults[side])} (stop and start the arm)"
@@ -784,6 +1343,51 @@ class PolicyNode:
             if side not in state or now - state[side][1] > self.args.state_timeout:
                 return f"no fresh {side} arm state"
         return None
+
+    # -- what the UI draws on head_left ------------------------------------------
+
+    def _pixel(self, p_arm) -> list[float] | None:
+        """Normalized head_left coordinates (0..1) of a point in arm_origin."""
+        if self.head_cam is None:
+            return None
+        uv = self.head_cam.to_pixel(p_arm)
+        if uv is None:
+            return None
+        return [round(uv[0] / BBOX_REF[0], 4), round(uv[1] / BBOX_REF[1], 4)]
+
+    def _chunk_path(self, chunk: np.ndarray) -> dict | None:
+        """Both fingertips over the chunk (every 3rd step: 0.1 s), on head_left."""
+        if self.fk is None or self.head_cam is None:
+            return None
+        out = {}
+        for side in SIDES:
+            pts = [self._pixel(self.fk.point(np.asarray(chunk[k], float), side, FINGERTIP_LOCAL))
+                   for k in range(0, len(chunk), 3)]
+            out[side] = [p for p in pts if p is not None]
+        return out
+
+    def _viz(self, now: float) -> dict:
+        ps = self.press_ctl.status()
+        if now - (self._force_hist[-1][0] + self._force_t0 if self._force_hist else -1.0) >= 0.1:
+            self._force_hist.append((round(now - self._force_t0, 2), ps["force_n"] if ps["engaged"] else 0.0,
+                                     ps["depth_cm"], int(ps["blocked"])))
+        tips = {}
+        if self.fk is not None:
+            with self.lock:
+                right, left = self.state.get("right"), self.state.get("left")
+            if right is not None and left is not None:
+                q16 = np.concatenate([right[0][:8], left[0][:8]])
+                tips = {side: self._pixel(self.fk.point(q16, side, FINGERTIP_LOCAL)) for side in SIDES}
+        target = self.place_target
+        return {
+            "tips": tips,
+            "traj": self._viz_traj if self.ctl.mode == RUNNING else None,
+            "target": None if target is None else self._pixel(target.point),
+            "steer": self._steer_kind if self.ctl.mode == RUNNING else None,
+            "force": list(self._force_hist),
+            "force_t": round(now - self._force_t0, 2),
+            "press": ps,
+        }
 
     def _publish_status(self, now: float) -> None:
         with self.lock:
@@ -821,7 +1425,31 @@ class PolicyNode:
                 "height_cm": round(self.lift_params.height_m * 100),
                 "duration_s": self.lift_params.duration_s,
             },
+            "place": {
+                "guide": bool(self.args.place_guide),
+                "right_start": bool(self.args.right_start),
+                "camera": self.head_cam is not None,
+                "error": self.place_error,
+                "target_cm": None if self.place_target is None else [round(float(v) * 100, 1) for v in self.place_target.point],
+                "fingertips": self.contact.last,
+                "lined_up": self.place_lined,
+                "contact": self.contact_at is not None,
+                "right_active": self.right_plan is not None,
+                "right_last": self.right_last,
+                "press": self.press_ctl.status(),
+            },
+            "recovery": {
+                "on": bool(self.args.recover),
+                "episode": self._episode,
+                # Interventions (a new bbox) are taken until the right hand holds the patch.
+                "intervention_open": not self._episode_pressed,
+                "retries": self._recoveries,
+                "max": self.args.recover_max,
+                "last": self.recovery_last,
+                "failure": self.failure.last,
+            },
             "chunk_left_s": round(self.ctl.chunk_left_s(now), 2),
+            "viz": self._viz(now),
             "can_start": self._why_not_start(now),
             "snapshot": self.snapshot,
             "log": list(self._log_lines),
@@ -946,6 +1574,75 @@ def build_parser() -> argparse.ArgumentParser:
         default=float(env("LIFT_GUIDANCE") or 0.1),
         help="VLS guidance strength (0.1 lifts ~9 of 10 cm in the recorded tests)",
     )
+    on = lambda s: str(s).strip().lower() not in ("", "off", "0", "false", "no")  # noqa: E731
+    p.add_argument(
+        "--place-guide",
+        type=on,
+        default=on(env("PLACE_GUIDE") or "on"),
+        help="steer the left fingertips to the bbox's top projected onto the back (on/off, place.py)",
+    )
+    p.add_argument("--place-guidance", type=float, default=float(env("PLACE_GUIDANCE") or 0.8))
+    p.add_argument(
+        "--place-top-frac",
+        type=float,
+        default=float(env("PLACE_TOP_FRAC") or 0.1),
+        help="how far below the bbox's top edge to aim, as a fraction of its height",
+    )
+    p.add_argument(
+        "--right-start",
+        type=on,
+        default=on(env("RIGHT_START") or "off"),
+        help="once the left fingertips are on the back, steer the right arm to the press point (on/off)",
+    )
+    p.add_argument("--right-start-guidance", type=float, default=float(env("RIGHT_START_GUIDANCE") or 2.0))
+    p.add_argument(
+        "--stroke-guide",
+        type=on,
+        default=on(env("STROKE_GUIDE") or "on"),
+        help="after the left-arm lift, keep the right fingertips' strokes on the patch (on/off, place.py)",
+    )
+    p.add_argument("--stroke-guidance", type=float, default=float(env("STROKE_GUIDANCE") or 0.8))
+    p.add_argument(
+        "--place-press",
+        type=on,
+        default=on(env("PLACE_PRESS") or "on"),
+        help="press the left fingertips into the back once they are in front of the target (on/off, press.py)",
+    )
+    p.add_argument("--press-gap", type=float, default=float(env("PRESS_GAP_M") or 0.015),
+                   help="m the command is kept past the blocked fingertips (~340 N/m: 0.015 is ~5 N)")
+    p.add_argument(
+        "--recover",
+        type=on,
+        default=on(env("RECOVER") or "on"),
+        help="before the right hand presses, retreat and retry when the placement fails (on/off)",
+    )
+    p.add_argument("--recover-max", type=int, default=int(env("RECOVER_MAX") or 2),
+                   help="retries per episode; then the arms go back and the episode ends as a failure")
+    p.add_argument("--retreat-m", type=float, default=float(env("RETREAT_M") or 0.08),
+                   help="how far off the back the left fingertips retreat (m)")
+    p.add_argument("--joint-limits", default=env("JOINT_LIMITS")
+                   or "nodes/dora-openarm-teleop/src/dora_openarm_teleop/joint_limits.yaml")
+    p.add_argument(
+        "--auto-end",
+        type=on,
+        default=on(env("AUTO_END") or "on"),
+        help="ease back and end the episode a while after the patch is on (on/off)",
+    )
+    p.add_argument("--auto-end-after-lift", type=float, default=float(env("AUTO_END_AFTER_LIFT_S") or 16.0))
+    p.add_argument("--auto-end-after-contact", type=float, default=float(env("AUTO_END_AFTER_CONTACT_S") or 26.0))
+    p.add_argument("--auto-end-max", type=float, default=float(env("AUTO_END_MAX_S") or 45.0))
+    p.add_argument(
+        "--run-log",
+        type=on,
+        default=on(env("POLICY_RUN_LOG") or "on"),
+        help="record every run (images, depth, chunks, joints) under --run-log-dir (on/off, runlog.py)",
+    )
+    p.add_argument("--run-log-dir", default=env("POLICY_RUN_LOG_DIR") or "out/policy-runs")
+    p.add_argument(
+        "--head-camera",
+        default=env("HEAD_CAMERA") or "configs/head_camera.json",
+        help="the head camera's pose in arm_origin (scripts/calibrate-head-camera.py)",
+    )
     p.add_argument(
         "--seed",
         default=env("POLICY_SEED") or "0",
@@ -956,13 +1653,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--state-timeout", type=float, default=0.25)
     p.add_argument("--host", default=env("POLICY_UI_HOST", "127.0.0.1"))
     p.add_argument("--port", type=int, default=int(env("POLICY_UI_PORT", "8010")))
-    # The voice assistant (assistant.py). The key comes from OPENAI_API_KEY, or
-    # from the file OPENAI_API_KEY_FILE (default ~/.config/openai/api_key).
+    # The voice assistant (assistant.py): speech recognition and speech on this PC,
+    # the decisions on the user's ChatGPT plan (Sign in with ChatGPT: scripts/chatgpt-login).
     p.add_argument("--presets", default=env("PATCH_PRESETS", "configs/patch_presets.yaml"))
     p.add_argument("--vlm-model", default=env("VLM_MODEL", "gpt-6.2-sol"))
-    p.add_argument("--stt-model", default=env("STT_MODEL", "gpt-4o-transcribe"))
-    p.add_argument("--tts-model", default=env("TTS_MODEL", "gpt-4o-mini-tts"))
-    p.add_argument("--tts-voice", default=env("TTS_VOICE", "alloy"))
+    p.add_argument("--stt-model", default=env("STT_MODEL", "reazonspeech-k2-v2"),
+                   help="reazonspeech-k2-v2 (CPU), or a Whisper model on the Hugging Face hub (GPU)")
+    p.add_argument("--voice-log-dir", default=env("VOICE_LOG_DIR", "out/voice-log"),
+                   help="every utterance (WAV) and what speech recognition heard; empty: off")
+    p.add_argument("--voicevox-url", default=env("VOICEVOX_URL", "http://127.0.0.1:50021"))
+    p.add_argument("--voicevox-speaker", type=int, default=int(env("VOICEVOX_SPEAKER", "14")),
+                   help="VOICEVOX style id (14: 冥鳴ひまり ノーマル); curl $VOICEVOX_URL/speakers lists them")
     return p
 
 
@@ -1015,14 +1716,18 @@ def resolve_defaults(args: argparse.Namespace) -> None:
     args.seed = None if seed in ("random", "none", "") else int(seed)
 
 
-def openai_api_key() -> str | None:
-    return os.environ.get("OPENAI_API_KEY", "").strip() or None
-
-
 def make_assistant(args: argparse.Namespace, shared: web.Shared, log):
-    """The voice assistant, or None without presets. Without a key it runs disabled
-    (the UI says why) so the rest of the node works as before."""
-    from dora_openarm_policy.assistant import Assistant, OpenAIBackend
+    """The voice assistant, or None without presets. Without a ChatGPT sign-in or the
+    VOICEVOX engine it runs disabled (the UI says why) so the rest of the node works."""
+    from dora_openarm_policy.assistant import (
+        Assistant,
+        LocalChatGPTBackend,
+        LocalReazon,
+        LocalWhisper,
+        SpeechGate,
+        Voicevox,
+    )
+    from dora_openarm_policy.chatgpt import ChatGPTAuth
     from dora_openarm_policy.presets import Presets
 
     try:
@@ -1031,23 +1736,35 @@ def make_assistant(args: argparse.Namespace, shared: web.Shared, log):
         log(f"assistant off: presets {args.presets}: {error}")
         return None, []
     backend, why = None, None
-    key = openai_api_key()
-    if key is None:
-        why = "OPENAI_API_KEY is not set (put it in .env at the repository root)"
-    else:
-        try:
-            backend = OpenAIBackend(key, args.vlm_model, args.stt_model, args.tts_model, args.tts_voice)
-        except Exception as error:  # noqa: BLE001 - shown in the UI
-            why = f"OpenAI client: {error}"
+    try:
+        auth = ChatGPTAuth()
+        tts = Voicevox(args.voicevox_url, args.voicevox_speaker)
+        if not auth.signed_in:
+            why = "not signed in with ChatGPT (run scripts/chatgpt-login)"
+        else:
+            try:
+                version = tts.check()
+            except OSError as error:
+                why = f"no VOICEVOX engine at {args.voicevox_url} ({error}; scripts/voice starts it)"
+            else:
+                stt = LocalReazon(log=log) if args.stt_model == "reazonspeech-k2-v2" else LocalWhisper(args.stt_model, log=log)
+                backend = LocalChatGPTBackend(auth, args.vlm_model, stt, tts, log=log, gate=SpeechGate())
+                log(f"assistant: VOICEVOX {version} at {args.voicevox_url}, speaker {args.voicevox_speaker}")
+    except Exception as error:  # noqa: BLE001 - shown in the UI
+        why = f"{type(error).__name__}: {error}"
     log(
         f"assistant: {len(presets.items)} presets from {args.presets}; "
         + (
-            f"VLM {args.vlm_model}, STT {args.stt_model}, TTS {args.tts_model}/{args.tts_voice}"
+            f"text {args.vlm_model} on the ChatGPT plan ({auth.email or 'signed in'}), "
+            f"speech recognition {args.stt_model} here, speech VOICEVOX"
             if backend
             else f"off: {why}"
         )
     )
-    return Assistant(shared, presets, backend, log, setup_error=why), presets.as_status()
+    return (
+        Assistant(shared, presets, backend, log, setup_error=why, voice_log_dir=args.voice_log_dir),
+        presets.as_status(),
+    )
 
 
 def main(argv: list[str] | None = None) -> None:

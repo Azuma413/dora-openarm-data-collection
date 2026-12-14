@@ -3,144 +3,182 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OpenArm Policy</title>
+<title>OpenArm 湿布貼り</title>
 <style>
   :root {
-    --bg: #111418; --panel: #1b2027; --line: #2c333d; --text: #e6e9ee; --muted: #9aa4b2;
+    --bg: #0f1216; --panel: #191e25; --line: #2a313b; --text: #e6e9ee; --muted: #8f9aa8;
     --go: #1f9d55; --stop: #d64545; --warn: #d69e2e; --accent: #3b82f6; --box: #22c55e;
+    --left: #22d3ee; --right: #f472b6; --target: #facc15;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
-  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); }
-  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
-  .badge { padding: 3px 10px; border-radius: 999px; font-weight: 700; font-size: 13px; background: var(--line); }
-  .badge.running { background: var(--go); }
-  .badge.stopped { background: var(--stop); }
-  .badge.returning { background: var(--warn); color: #111; }
-  main { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 16px; padding: 16px; }
-  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
-  .stage { position: relative; background: #000; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; user-select: none; }
-  .stage img { display: block; width: 100%; height: auto; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, sans-serif;
+         display: grid; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; }
+  header { display: flex; align-items: center; gap: 10px; padding: 6px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  .badge { padding: 2px 10px; border-radius: 999px; font-weight: 700; font-size: 13px; background: var(--line); white-space: nowrap; }
+  .badge.running { background: var(--go); } .badge.stopped { background: var(--stop); }
+  .badge.returning, .badge.retreating { background: var(--warn); color: #111; }
+  #phase { font-weight: 600; font-size: 14px; }
+  #reason { color: var(--muted); }
+  #checks { margin-left: auto; display: flex; gap: 4px; flex-wrap: wrap; }
+  .chip { padding: 1px 8px; border-radius: 4px; font-size: 12px; background: #2a313b; white-space: nowrap; }
+  .chip.ok { background: #14532d; color: #bbf7d0; } .chip.bad { background: #7f1d1d; color: #fecaca; } .chip.mid { background: #713f12; color: #fde68a; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) clamp(260px, 22vw, 330px) clamp(280px, 25vw, 380px);
+         gap: 10px; padding: 10px; min-height: 0; }
+  .col { display: flex; flex-direction: column; gap: 8px; min-height: 0; min-width: 0; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; min-height: 0; }
+  .panel h2 { font-size: 12px; color: var(--muted); margin: 0 0 6px; font-weight: 600; }
+  .col > .panel { flex: 0 0 auto; }
+  .col > .panel.grow { flex: 1 1 auto; display: flex; flex-direction: column; }
+  .scroll { overflow: auto; min-height: 0; }
+  /* camera: as large as fits, 16:9, the overlay on top */
+  .camwrap { flex: 0 0 auto; min-height: 0; display: flex; align-items: flex-start; justify-content: center; }
+  .stage { position: relative; background: #000; border: 1px solid var(--line); border-radius: 6px; overflow: hidden;
+           user-select: none; aspect-ratio: 16 / 9; width: 100%; max-height: 100%; }
+  .stage img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
-  .hint { color: var(--muted); margin: 6px 2px 0; }
-  .viewbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
-  .viewbar span { flex: 1; min-width: 200px; }
-  .viewbar span b { color: var(--box); }
-  .viewbar span.live b { color: var(--warn); }
-  .viewbar button { width: auto; margin: 0; padding: 6px 12px; font-size: 13px; }
-  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 12px; margin-bottom: 12px; }
-  .panel h2 { font-size: 13px; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
-  button { width: 100%; padding: 10px; margin: 0 0 8px; border: 0; border-radius: 6px; font-size: 15px; font-weight: 600;
+  .viewbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
+  .viewbar .k { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 4px; }
+  .viewbar button { width: auto; margin: 0; padding: 3px 10px; font-size: 12px; }
+  .forcebox { display: grid; grid-template-columns: minmax(0, 1fr) 220px; gap: 10px; align-items: stretch; flex: 1 1 auto; min-height: 100px; }
+  #force { width: 100%; height: 100%; display: block; background: #0b0e12; border-radius: 4px; }
+  #forcenum { font-size: 13px; }
+  #forcenum b { font-size: 22px; }
+  button { width: 100%; padding: 8px; margin: 0 0 6px; border: 0; border-radius: 6px; font-size: 14px; font-weight: 600;
            color: var(--text); background: #2a3340; cursor: pointer; }
   button:hover:not(:disabled) { filter: brightness(1.15); }
-  button:disabled { opacity: .45; cursor: not-allowed; }
-  #start { background: var(--go); font-size: 17px; padding: 14px; }
-  #stop { background: var(--stop); font-size: 22px; padding: 18px; }
-  .why { color: var(--warn); min-height: 1.4em; margin: -2px 0 8px; font-size: 13px; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  td { padding: 3px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  td:first-child { color: var(--muted); width: 42%; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  #stop { background: var(--stop); font-size: 22px; padding: 14px; }
+  #start { background: var(--go); font-size: 16px; padding: 11px; }
+  #proceed { background: #2563eb; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .row2 button { font-size: 13px; }
+  .why { color: var(--warn); min-height: 1.3em; font-size: 12px; margin: -2px 0 4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  td { padding: 2px 3px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  td:first-child { color: var(--muted); width: 38%; }
   .ok { color: #4ade80; } .bad { color: #f87171; } .mid { color: #fbbf24; }
-  #view { width: 100%; image-rendering: pixelated; border-radius: 4px; background: #000; min-height: 40px; }
-  #log { font: 12px/1.4 ui-monospace, monospace; color: var(--muted); max-height: 220px; overflow: auto; white-space: pre-wrap; margin: 0; }
+  #view { width: 100%; max-height: 22vh; object-fit: contain; image-rendering: pixelated; border-radius: 4px; background: #000; display: block; }
+  #log { font: 11px/1.35 ui-monospace, monospace; color: var(--muted); white-space: pre-wrap; margin: 0; }
   kbd { background: #2a3340; border-radius: 3px; padding: 0 4px; }
   #mic { background: var(--accent); }
   #mic.on { background: var(--stop); }
   .voicerow { display: flex; gap: 8px; align-items: center; }
   .voicerow button { width: auto; flex: 0 0 auto; margin: 0; }
   #vstate { font-weight: 600; }
-  .meter { position: relative; height: 10px; background: #0b0e12; border-radius: 5px; margin: 10px 0 4px; overflow: hidden; }
+  .meter { position: relative; height: 8px; background: #0b0e12; border-radius: 4px; margin: 8px 0 2px; overflow: hidden; }
   #level { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: #4ade80; }
   #thr { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--warn); }
   #absline { position: absolute; top: -2px; bottom: -2px; width: 2px; background: #fff; }
-  .small { color: var(--muted); font-size: 12px; }
+  .small { color: var(--muted); font-size: 11px; }
   .small input[type=range] { width: 100%; }
-  #vinfo { font-size: 13px; margin: 6px 0; }
-  #chat { max-height: 220px; overflow: auto; font-size: 13px; margin: 8px 0; }
-  #chat .u { color: #93c5fd; } #chat .a { color: #e6e9ee; } #chat div { margin: 2px 0; }
-  #textform { display: flex; gap: 6px; }
-  #textform input { flex: 1; min-width: 0; padding: 8px; border-radius: 6px; border: 1px solid var(--line); background: #0b0e12; color: var(--text); }
+  details summary { cursor: pointer; color: var(--muted); font-size: 11px; }
+  #vinfo { font-size: 12px; margin: 4px 0; }
+  #chat { font-size: 14px; }
+  #chat div { margin: 4px 0; padding: 4px 8px; border-radius: 6px; max-width: 92%; }
+  #chat .u { background: #1e3a5f; margin-left: auto; } #chat .a { background: #2a313b; }
+  #textform { display: flex; gap: 6px; margin-top: 6px; }
+  #textform input { flex: 1; min-width: 0; padding: 7px; border-radius: 6px; border: 1px solid var(--line); background: #0b0e12; color: var(--text); }
   #textform button { width: auto; margin: 0; }
-  .viewbar label { color: var(--muted); font-size: 13px; }
+  #vreset { margin: 6px 0 0; padding: 5px; font-size: 12px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>OpenArm 方策検証（small flow）</h1>
+  <h1>OpenArm 湿布貼り</h1>
   <span id="mode" class="badge">接続中…</span>
-  <span id="reason" style="color:var(--muted)"></span>
+  <span id="phase"></span>
+  <span id="reason"></span>
+  <div id="checks"></div>
 </header>
 <main>
-  <section>
+  <section class="col">
     <div class="viewbar">
-      <span id="viewlabel"><b>ライブ</b></span>
-      <button id="toggleview">ライブ表示に切替</button>
+      <span><span class="k" style="background:var(--box)"></span>目標 bbox（ドラッグで指定）</span>
+      <span><span class="k" style="background:var(--target)"></span>貼る目標点</span>
+      <span><span class="k" style="background:var(--left)"></span>左指先と予定軌道</span>
+      <span><span class="k" style="background:var(--right)"></span>右指先と予定軌道</span>
+      <label><input type="checkbox" id="showpresets"> プリセット</label>
+      <label><input type="checkbox" id="showtraj" checked> 軌道</label>
+      <button id="toggleview">静止画で見る</button>
       <button id="snapnow">今の画像を撮る</button>
-      <label><input type="checkbox" id="showpresets" checked> プリセット</label>
     </div>
-    <div class="stage" id="stage">
-      <img id="head" src="/head.mjpg" alt="head_left">
-      <canvas id="overlay"></canvas>
+    <div class="camwrap" id="camwrap">
+      <div class="stage" id="stage">
+        <img id="head" src="/head.mjpg" alt="head_left">
+        <canvas id="overlay"></canvas>
+      </div>
     </div>
-    <p class="hint">head_left（ZED 左）。初期動作のあと・動作が止まったあとに、その時点の静止画へ自動で切り替わります。ドラッグで対象の bbox を描きます。動作中に描き直すと、次の推論から新しい bbox を使います。</p>
+    <div class="forcebox">
+      <canvas id="force"></canvas>
+      <div class="panel" id="forcenum"></div>
+    </div>
   </section>
-  <aside>
-    <div class="panel">
-      <h2>音声対話</h2>
-      <div class="voicerow">
-        <button id="mic">🎤 音声オン</button>
-        <span id="vstate">オフ</span>
-      </div>
-      <div id="voicehint" class="why" style="display:none">画面のどこかを一度クリックすると、音声の聞き取りと返事の再生が始まります。</div>
-      <div class="small" id="vnums" style="font-family: ui-monospace, monospace; margin-top: 6px">
-
-      </div>
-      <div class="meter"><div id="level"></div><div id="thr"></div><div id="absline"></div></div>
-      <div class="small">感度: 周りの音より <span id="thrval">12</span> dB 大きい音を声とみなします（小さいほど敏感）
-        <input type="range" id="thrdb" min="6" max="30" value="12"></div>
-      <div class="small">最小音量: <span id="absval">-58</span> dBFS より小さい音は声とみなしません（メーターの白線）
-        <input type="range" id="absmin" min="-80" max="-30" value="-58"></div>
-      <div id="vinfo"></div>
-      <div id="chat"></div>
-      <form id="textform"><input id="textin" placeholder="文字でも指示できます（例: 左肩に貼って）"><button>送信</button></form>
-      <button id="vreset" style="margin-top:8px">対話を最初からやり直す</button>
-    </div>
+  <section class="col">
     <div class="panel">
       <button id="stop">■ 停止 <small>(<kbd>Space</kbd>)</small></button>
       <button id="start">▶ 方策スタート</button>
       <div class="why" id="why"></div>
-      <div class="small" style="margin-bottom:10px">実行速度: <b id="speedval">100</b>%（動作中でもすぐ反映。遅いほど同じ動きをゆっくり実行）
+      <button id="proceed">湿布を受け取った</button>
+      <div class="row2">
+        <button id="reset">初期化（初期動作から）</button>
+        <button id="lift">左腕を持ち上げる</button>
+      </div>
+      <label class="small" style="display:block;margin:-2px 0 6px"><input type="checkbox" id="liftauto" checked> 右手が押さえたら自動で左腕を持ち上げる</label>
+      <div class="small">実行速度 <b id="speedval">100</b>%
         <input type="range" id="speed" min="10" max="100" step="5" value="100"></div>
-      <button id="proceed">湿布を受け取った（グリッパーを閉じて戻す）</button>
-      <button id="reset">初期姿勢に戻して初期動作をやり直す</button>
-      <button id="lift">左腕を持ち上げる（湿布を離す）</button>
-      <label class="small" style="display:block;margin:-2px 0 10px"><input type="checkbox" id="liftauto" checked> 右腕が湿布を押さえたら、自動で左腕を持ち上げる</label>
-      <button id="test">試し推論（腕は動かさない）</button>
-      <button id="clear">bbox を消す</button>
+      <div class="row2" style="margin-top:6px">
+        <button id="test">試し推論</button>
+        <button id="clear">bbox を消す</button>
+      </div>
     </div>
-    <div class="panel">
+    <div class="panel grow">
       <h2>状態</h2>
-      <table id="status"></table>
+      <div class="scroll"><table id="status"></table></div>
     </div>
     <div class="panel">
-      <h2>方策への入力（head + bbox / wrist_right、学習時と同じ解像度）</h2>
+      <h2>方策への入力（head + bbox / wrist_right）</h2>
       <img id="view" alt="">
     </div>
-    <div class="panel">
-      <h2>ログ</h2>
-      <pre id="log"></pre>
+  </section>
+  <section class="col">
+    <div class="panel grow" style="flex: 3 1 0">
+      <div class="voicerow">
+        <button id="mic">🎤 音声オン</button>
+        <span id="vstate">オフ</span>
+      </div>
+      <div id="voicehint" class="why" style="display:none">画面のどこかを一度クリックすると、聞き取りと返事の再生が始まります。</div>
+      <div class="meter"><div id="level"></div><div id="thr"></div><div id="absline"></div></div>
+      <details>
+        <summary>聞き取りの調整</summary>
+        <div class="small" id="vnums" style="font-family: ui-monospace, monospace"></div>
+        <div class="small">感度: 周りの音より <span id="thrval">12</span> dB 大きい音を声とみなす
+          <input type="range" id="thrdb" min="6" max="30" value="12"></div>
+        <div class="small">最小音量: <span id="absval">-58</span> dBFS 未満は声とみなさない（白線）
+          <input type="range" id="absmin" min="-80" max="-30" value="-58"></div>
+      </details>
+      <div id="vinfo"></div>
+      <div id="chat" class="scroll" style="flex:1 1 auto"></div>
+      <form id="textform"><input id="textin" placeholder="文字でも指示できます（例: もっと右）"><button>送信</button></form>
+      <button id="vreset">対話を最初からやり直す</button>
     </div>
-  </aside>
+    <div class="panel grow" style="flex: 2 1 0">
+      <h2>ログ</h2>
+      <pre id="log" class="scroll"></pre>
+    </div>
+  </section>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
 const img = $("head"), canvas = $("overlay"), ctx = canvas.getContext("2d");
 let status = {}, drag = null;
-// "snapshot": the frozen frame from /snapshot.jpg (switched to whenever a new one is taken); "live": /head.mjpg.
-let view = "live", shownSnap = 0;
+// Live by default (/head.mjpg); "snapshot" only when asked for (/snapshot.jpg).
+let view = "live";
 
-const MODE_LABEL = { passthrough: "クラッチ（方策オフ）", running: "方策で動作中", stopped: "停止中", returning: "戻り中" };
+const MODE_LABEL = { passthrough: "クラッチ", running: "方策で動作中", stopped: "停止中", returning: "戻り中", retreating: "背中から離れ中" };
 const CLUTCH_LABEL = { setup: "初期動作中", waiting: "湿布待ち", locked: "保持", released: "保持", engaged: "操作中", stale: "保持（入力なし）" };
+const STEER_LABEL = { place: "貼る位置へ誘導", lift: "左腕を剥がす", stroke: "右手で撫でる", right_start: "右腕を押さえ位置へ" };
 
 async function post(path, body) {
   try {
@@ -161,50 +199,30 @@ let speedTouched = 0;
 $("speed").oninput = () => { $("speedval").textContent = $("speed").value; speedTouched = performance.now(); };
 $("speed").onchange = () => { speedTouched = performance.now(); post("/speed", { speed: Number($("speed").value) / 100 }); };
 $("snapnow").onclick = () => act("snapshot");
+$("showtraj").onchange = () => draw();
 $("toggleview").onclick = () => {
   const snap = status.snapshot;
-  if (view === "live" && snap) { view = "snapshot"; img.src = `/snapshot.jpg?seq=${snap.seq}`; shownSnap = snap.seq; }
+  if (view === "live" && snap) { view = "snapshot"; img.src = `/snapshot.jpg?seq=${snap.seq}`; }
   else { view = "live"; img.src = "/head.mjpg?t=" + Date.now(); }
-  renderView();
+  $("toggleview").textContent = view === "live" ? "静止画で見る" : `ライブに戻す（静止画: ${snap ? snap.label + " " + snap.time : ""}）`;
 };
-function renderView() {
-  const snap = status.snapshot, label = $("viewlabel");
-  if (view === "snapshot" && snap) {
-    label.className = "";
-    label.innerHTML = `表示中: <b>${snap.label}の画像</b>（${snap.time}）`;
-    $("toggleview").textContent = "ライブ表示に切替";
-  } else {
-    label.className = "live";
-    label.innerHTML = "表示中: <b>ライブ</b>";
-    $("toggleview").textContent = "静止画に戻す";
-    $("toggleview").disabled = !snap;
-    return;
-  }
-  $("toggleview").disabled = false;
-}
-function updateSnapshot() {
-  const snap = status.snapshot;
-  if (snap && snap.seq !== shownSnap) {
-    // A new frozen frame (after the intro, after a run, or taken by hand): show it.
-    shownSnap = snap.seq;
-    view = "snapshot";
-    img.src = `/snapshot.jpg?seq=${snap.seq}`;
-  }
-  renderView();
-}
 document.addEventListener("keydown", (e) => {
   // Esc stops from anywhere; Space only outside the text box, where it is typing.
   if (e.code === "Escape" || (e.code === "Space" && e.target.tagName !== "INPUT")) { e.preventDefault(); act("stop"); }
 });
 
-function resize() {
-  const r = img.getBoundingClientRect();
-  canvas.width = Math.round(r.width * devicePixelRatio);
-  canvas.height = Math.round(r.height * devicePixelRatio);
-  draw();
+// The camera as large as the column allows at 16:9, the force chart below it taking the rest.
+function fitStage() {
+  const col = $("camwrap").parentElement, st = $("stage");
+  const room = col.clientHeight - col.querySelector(".viewbar").offsetHeight - 2 * 8 - 100;
+  const width = Math.max(200, Math.min(col.clientWidth, room * 16 / 9));
+  $("camwrap").style.height = width * 9 / 16 + "px";
+  st.style.width = width + "px"; st.style.height = width * 9 / 16 + "px";
+  canvas.width = Math.round(width * devicePixelRatio); canvas.height = Math.round(width * 9 / 16 * devicePixelRatio);
+  const f = $("force"); f.width = f.clientWidth * devicePixelRatio; f.height = f.clientHeight * devicePixelRatio;
+  draw(); drawForce();
 }
-new ResizeObserver(resize).observe(img);
-img.addEventListener("load", resize);
+new ResizeObserver(fitStage).observe(document.querySelector("main"));
 
 function norm(e) {
   const r = canvas.getBoundingClientRect();
@@ -220,13 +238,28 @@ canvas.addEventListener("pointerup", (e) => {
   draw();
 });
 
+const D = () => devicePixelRatio;
 function rect(b, color, dashed, width) {
   const w = canvas.width, h = canvas.height;
   const x1 = Math.min(b[0], b[2]) * w, y1 = Math.min(b[1], b[3]) * h, x2 = Math.max(b[0], b[2]) * w, y2 = Math.max(b[1], b[3]) * h;
-  ctx.setLineDash(dashed ? [8 * devicePixelRatio, 6 * devicePixelRatio] : []);
-  ctx.lineWidth = (width || 3) * devicePixelRatio;
+  ctx.setLineDash(dashed ? [8 * D(), 6 * D()] : []);
+  ctx.lineWidth = (width || 3) * D();
   ctx.strokeStyle = color;
   ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+}
+function dot(p, color, r, label) {
+  if (!p) return;
+  const x = p[0] * canvas.width, y = p[1] * canvas.height;
+  ctx.beginPath(); ctx.arc(x, y, r * D(), 0, 2 * Math.PI); ctx.fillStyle = color; ctx.fill();
+  ctx.lineWidth = 1.5 * D(); ctx.strokeStyle = "#000"; ctx.stroke();
+  if (label) { ctx.font = `bold ${13 * D()}px system-ui`; ctx.fillStyle = color; ctx.fillText(label, x + (r + 3) * D(), y - (r + 2) * D()); }
+}
+function path(pts, color) {
+  if (!pts || pts.length < 2) return;
+  ctx.setLineDash([]); ctx.lineWidth = 2.5 * D(); ctx.strokeStyle = color; ctx.globalAlpha = 0.9;
+  ctx.beginPath(); pts.forEach((p, i) => { const x = p[0] * canvas.width, y = p[1] * canvas.height; if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); }); ctx.stroke();
+  pts.forEach((p, i) => { ctx.globalAlpha = 0.35 + 0.65 * i / pts.length; ctx.beginPath(); ctx.arc(p[0] * canvas.width, p[1] * canvas.height, 2.5 * D(), 0, 7); ctx.fillStyle = color; ctx.fill(); });
+  ctx.globalAlpha = 1;
 }
 function draw() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -234,84 +267,136 @@ function draw() {
     for (const p of status.presets) {
       const s = p.shown || p.bbox, grid = !!p.shown && p.shown.join() !== p.bbox.join();
       rect(s, "rgba(255,170,0,0.8)", false, 1.5);
-      const x = grid ? ((s[0] + s[2]) / 2) * canvas.width - 9 * devicePixelRatio : s[0] * canvas.width;
-      const y = grid ? ((s[1] + s[3]) / 2) * canvas.height + 9 * devicePixelRatio : s[1] * canvas.height;
-      ctx.font = `${14 * devicePixelRatio}px system-ui`;
+      const x = grid ? ((s[0] + s[2]) / 2) * canvas.width - 9 * D() : s[0] * canvas.width;
+      const y = grid ? ((s[1] + s[3]) / 2) * canvas.height + 9 * D() : s[1] * canvas.height;
+      ctx.font = `${14 * D()}px system-ui`;
       ctx.fillStyle = "rgba(255,170,0,0.9)";
-      ctx.fillRect(x, y - 18 * devicePixelRatio, 18 * devicePixelRatio, 18 * devicePixelRatio);
+      ctx.fillRect(x, y - 18 * D(), 18 * D(), 18 * D());
       ctx.fillStyle = "#000";
-      ctx.fillText(String(p.id), x + 4 * devicePixelRatio, y - 4 * devicePixelRatio);
+      ctx.fillText(String(p.id), x + 4 * D(), y - 4 * D());
     }
   }
   if (status.bbox) rect(status.bbox, "#22c55e", false);
   if (drag) rect(drag, "#facc15", true);
+  const v = status.viz || {};
+  if ($("showtraj").checked && v.traj) { path(v.traj.left, "#22d3ee"); path(v.traj.right, "#f472b6"); }
+  if (v.target) {
+    const x = v.target[0] * canvas.width, y = v.target[1] * canvas.height, r = 9 * D();
+    ctx.setLineDash([]); ctx.lineWidth = 2.5 * D(); ctx.strokeStyle = "#facc15";
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.moveTo(x - 2 * r, y); ctx.lineTo(x + 2 * r, y); ctx.moveTo(x, y - 2 * r); ctx.lineTo(x, y + 2 * r); ctx.stroke();
+  }
+  const tips = v.tips || {};
+  dot(tips.left, "#22d3ee", 6, "左");
+  dot(tips.right, "#f472b6", 6, "右");
+}
+
+// Left press force over the last 30 s (estimated: arm stiffness x command past the fingertips).
+function drawForce() {
+  const c = $("force"), g = c.getContext("2d"), W = c.width, H = c.height, v = status.viz || {};
+  g.clearRect(0, 0, W, H);
+  const T = 30, top = 10, now = v.force_t || 0, pts = (v.force || []).filter((p) => p[0] >= now - T);
+  const X = (t) => (1 - (now - t) / T) * W, Y = (f) => H - Math.min(f, top) / top * (H - 14 * D()) - 2;
+  g.font = `${10 * D()}px system-ui`; g.fillStyle = "#6b7280"; g.strokeStyle = "#232a33"; g.lineWidth = 1;
+  for (const f of [0, 2, 4, 6, 8, 10]) { g.beginPath(); g.moveTo(0, Y(f)); g.lineTo(W, Y(f)); g.stroke(); g.fillText(`${f} N`, 3, Y(f) - 2); }
+  for (const p of pts) if (p[3]) { g.fillStyle = "rgba(74,222,128,0.18)"; g.fillRect(X(p[0]) - 2, 0, 4 * D(), H); }
+  g.strokeStyle = "#f59e0b"; g.lineWidth = 2 * D(); g.beginPath();
+  pts.forEach((p, i) => { if (i) g.lineTo(X(p[0]), Y(p[1])); else g.moveTo(X(p[0]), Y(p[1])); }); g.stroke();
+  g.fillStyle = "#9aa4b2"; g.fillText("左手の押し付け力（推定、直近 30 秒。緑: 背中に当たっている）", 40 * D(), 12 * D());
 }
 
 function cls(ok) { return ok ? "ok" : "bad"; }
 function row(k, v, c) { return `<tr><td>${k}</td><td class="${c || ""}">${v}</td></tr>`; }
 function gateText(g) { return g ? (g.state === "engaged" ? "追従中" : `${g.state}（${g.reason}）`) : "—"; }
+function chip(label, state) { return `<span class="chip ${state}">${label}</span>`; }
+
+function phaseText() {
+  const m = status.mode || "", v = status.viz || {}, pl = status.place || {}, rc = status.recovery || {}, c = status.clutch || {};
+  if (m === "running") {
+    let t = STEER_LABEL[v.steer] || "方策のみ（誘導なし）";
+    if (v.press && v.press.engaged) t += v.press.blocked ? "・背中に押し付け中" : "・背中へ押し込み中";
+    if (pl.contact) t += "（接触済み）";
+    return t;
+  }
+  if (m === "retreating") return "背中から離れています" + (status.reason ? `：${status.reason}` : "");
+  if (m === "returning") return "初期位置へ戻っています";
+  if (m === "stopped") return "停止中";
+  if (c.left === "setup") return "初期動作中";
+  if (c.left === "waiting") return "湿布を受け取るのを待っています";
+  return "待機中（Start で開始）";
+}
 
 function render() {
   const m = status.mode || "";
   $("mode").textContent = MODE_LABEL[m] || m;
   $("mode").className = "badge " + m;
+  $("phase").textContent = phaseText();
   $("reason").textContent = m === "stopped" && status.reason ? `理由: ${status.reason}` : "";
   $("why").textContent = m === "running" ? "" : (status.can_start ? `開始できません: ${status.can_start}` : "");
   $("start").disabled = m === "running" || !!status.can_start;
   $("start").textContent = m === "stopped" ? "▶ 再開（今の bbox で）" : "▶ 方策スタート";
-  $("stop").disabled = !(m === "running" || m === "returning");
+  $("stop").disabled = !(m === "running" || m === "returning" || m === "retreating");
   if (status.speed !== undefined && performance.now() - speedTouched > 1500) {
-    // Follow the node's value unless the slider is being moved.
     $("speed").value = Math.round(status.speed * 100);
     $("speedval").textContent = $("speed").value;
   }
   $("proceed").disabled = !(m === "passthrough" && status.clutch && status.clutch.left === "waiting");
   $("reset").disabled = m === "returning";
   const lift = status.lift || {};
-  $("lift").disabled = !(m === "running" && lift.available && !lift.active);
-  $("lift").textContent = lift.active ? "左腕を持ち上げ中…" : `左腕を持ち上げる（${lift.duration_s || 1} 秒で ${lift.height_cm || 10} cm、湿布を離す）`;
+  $("lift").disabled = !(m === "running" && !lift.active);
+  $("lift").textContent = lift.active ? "持ち上げ中…" : "左腕を持ち上げる";
   if (lift.auto !== undefined && document.activeElement !== $("liftauto")) $("liftauto").checked = lift.auto;
-  const inf = status.inference || {}, p = status.policy || {}, cams = status.camera_age_s || {};
-  const g = status.gate || {}, c = status.clutch || {};
+
+  // start-up list
+  const p = status.policy || {}, g = status.gate || {}, cams = status.camera_age_s || {}, parts = (status.assistant || {}).parts || {};
+  const mf = status.motor_faults || {}, faults = Object.values(mf).flat().filter(Boolean);
+  let ch = "";
+  ch += chip(p.loaded ? `方策 ${p.name || ""}` : p.error ? "方策 失敗" : "方策 読み込み中", p.loaded ? "ok" : p.error ? "bad" : "mid");
+  const st = parts.stt;
+  ch += chip(st === "ready" ? "音声認識" : st === "loading" ? "音声認識 読み込み中" : st ? "音声認識 失敗" : "音声認識 オフ", st === "ready" ? "ok" : st === "loading" ? "mid" : "bad");
+  ch += chip(parts.tts ? "読み上げ" : "読み上げ オフ", parts.tts ? "ok" : "bad");
+  ch += chip(parts.chatgpt && parts.chatgpt !== "signed out" ? "ChatGPT" : "ChatGPT 未サインイン", parts.chatgpt && parts.chatgpt !== "signed out" ? "ok" : "bad");
+  ch += chip(mic ? "マイク" : "マイク オフ", mic ? "ok" : "mid");
+  for (const side of ["right", "left"]) { const s = g[side]; ch += chip(`ゲート${side === "right" ? "右" : "左"}`, s && s.state === "engaged" ? "ok" : "bad"); }
+  const camOk = ["head_left", "wrist_right"].every((n) => cams[n] !== undefined && cams[n] < 0.5);
+  ch += chip("カメラ", camOk ? "ok" : "bad");
+  ch += chip(faults.length ? `モーター異常 ${faults.join(",")}` : "モーター", faults.length ? "bad" : "ok");
+  $("checks").innerHTML = ch;
+
+  // force panel
+  const v = status.viz || {}, pr = v.press || {}, pl = status.place || {}, fp = pl.fingertips || {};
+  let fn = `<div>押し付け力 <b>${pr.engaged ? (pr.force_n || 0).toFixed(1) : "—"}</b> N</div>`;
+  fn += `<div class="small">押し込み ${pr.depth_cm ?? "—"} cm・指令と指先の差 ${pr.gap_cm ?? "—"} cm</div>`;
+  fn += `<div class="${pr.blocked ? "ok" : "small"}">${pr.engaged ? (pr.blocked ? "背中に当たっている" : "押し込み中") : "押し付けは未開始"}</div>`;
+  if (fp.along_cm !== undefined) fn += `<div class="small">左指先: 目標から ${fp.along_cm} cm・背中から ${fp.out_cm} cm</div>`;
+  $("forcenum").innerHTML = fn;
+
+  // status table
+  const inf = status.inference || {}, c = status.clutch || {}, rc = status.recovery || {};
   let html = "";
-  html += row("方策", p.loaded ? `${p.name || ""}（${p.trained_steps}, ${p.warm_ms} ms/回）` : (p.error ? `失敗: ${p.error}` : "読み込み中…"), p.loaded ? "ok" : (p.error ? "bad" : "mid"));
   html += row("ゲート 右 / 左", `${gateText(g.right)} / ${gateText(g.left)}`, cls(g.right && g.right.state === "engaged" && g.left && g.left.state === "engaged"));
-  const mf = status.motor_faults || {};
-  for (const [side, faults] of Object.entries(mf)) {
-    if (faults && faults.length) html += row(`モーター異常（${side === "right" ? "右" : "左"}）`, faults.join(", ") + (faults.some((f) => f.endsWith("=DISABLED")) ? "：再起動してトルクなし。腕の Stop → Start が必要" : ""), "bad");
-  }
+  for (const [side, fl] of Object.entries(mf)) if (fl && fl.length) html += row(`モーター異常（${side === "right" ? "右" : "左"}）`, fl.join(", "), "bad");
   html += row("クラッチ 右 / 左", `${CLUTCH_LABEL[c.right] || c.right || "—"} / ${CLUTCH_LABEL[c.left] || c.left || "—"}`);
-  for (const [name, age] of Object.entries(cams)) html += row(`カメラ ${name}`, `${(age * 1000).toFixed(0)} ms 前`, cls(age < 0.5));
-  html += row("bbox（1280×720 px）", status.bbox_px ? status.bbox_px.join(", ") : "未設定", status.bbox_px ? "" : "mid");
-  html += row("推論", inf.count ? `${inf.count} 回, ${inf.latency_ms} ms, 画像の遅れ ${inf.image_age_ms} ms` : "—");
-  if (inf.gap_rad !== undefined) html += row("最初の目標と現在の差", `${inf.gap_rad} rad（${inf.gap_joint}）`, inf.gap_rad < 0.1 ? "ok" : "mid");
-  if (inf.travel_rad !== undefined) html += row("チャンク内の最大移動", `${inf.travel_rad} rad（${inf.travel_joint}）`);
-  if (inf.test) html += row("試し推論", `差 ${inf.test.gap_rad} rad（${inf.test.gap_joint}）, 移動 ${inf.test.travel_rad} rad（${inf.test.travel_joint}）`);
+  html += row("推論", inf.count ? `${inf.count} 回・${inf.latency_ms} ms` + (inf.image_age_ms !== undefined ? `・画像の遅れ ${inf.image_age_ms} ms` : "") : "—");
+  if (inf.gap_rad !== undefined) html += row("目標と現在の差", `${inf.gap_rad} rad（${inf.gap_joint}）`, inf.gap_rad < 0.1 ? "ok" : "mid");
   if (inf.error) html += row("推論エラー", inf.error, "bad");
-  const VERDICT = { "policy holding": "方策の目標が止まっている", "blocked by contact?": "接触で動けない可能性" };
+  html += row("bbox（px）", status.bbox_px ? status.bbox_px.join(", ") : "未設定", status.bbox_px ? "" : "mid");
+  if (pl.target_cm) html += row("貼る目標点", `${pl.target_cm.join(", ")} cm${pl.lined_up ? "・位置合わせ済み" : ""}${pl.contact ? "・接触" : ""}`);
+  if (pl.error && !pl.target_cm) html += row("貼る目標点", pl.error, "bad");
+  if (rc.on !== undefined) html += row("介入・やり直し", `${rc.intervention_open ? "位置変更を受付中" : "右手が押さえたので受付終了"}・やり直し ${rc.retries}/${rc.max}${rc.last ? `<br>前回: ${rc.last.why}` : ""}`, rc.intervention_open ? "" : "mid");
+  if (status.lift) {
+    const l = status.lift;
+    html += row("左腕の持ち上げ", l.active ? "持ち上げ中" : l.done_this_run ? "この動作では実行済み" : l.auto ? "右手が押さえるのを待機" : "自動はオフ", l.active ? "ok" : "");
+  }
+  for (const [name, age] of Object.entries(cams)) html += row(`カメラ ${name}`, `${(age * 1000).toFixed(0)} ms 前`, cls(age < 0.5));
   for (const side of ["right", "left"]) {
     const d = (status.diag || {})[side];
-    if (!d) continue;
-    const v = d.verdict ? `<br><b>→ ${VERDICT[d.verdict] || d.verdict}</b>` : "";
-    html += row(`動作の様子（${side === "right" ? "右" : "左"}）`,
-      `目標 ${d.target_speed.toFixed(2)} rad/s・腕 ${d.arm_speed.toFixed(2)} rad/s<br>` +
-      `指令と実測の差 ${d.tracking.toFixed(3)} rad（J${d.tracking_joint}）・ゲートの遅れ ${d.gate_lag.toFixed(3)} rad<br>` +
-      `トルク ${d.torque.toFixed(1)} Nm（J${d.torque_joint}）${v}`, d.verdict ? "mid" : "");
+    if (d) html += row(`動作（${side === "right" ? "右" : "左"}）`, `目標 ${d.target_speed.toFixed(2)}・腕 ${d.arm_speed.toFixed(2)} rad/s・差 ${d.tracking.toFixed(3)} rad・トルク ${d.torque.toFixed(1)} Nm${d.verdict ? "<br><b>" + d.verdict + "</b>" : ""}`, d.verdict ? "mid" : "");
   }
-  if (status.lift) {
-    const l = status.lift, pr = l.press || {};
-    let txt = !l.available ? "使えません（small flow のときだけ）" : l.active ? "<b>持ち上げ中（VLS 誘導）</b>"
-      : l.done_this_run ? "この動作では実行済み" : l.auto ? "右腕が押さえるのを待っています" : "自動はオフ";
-    if (pr.dz !== undefined && m === "running") txt += `<br>右手は左手の ${(-pr.dz * 100).toFixed(0)} cm 下・水平 ${(pr.dxy * 100).toFixed(0)} cm・${pr.still ? "両手静止" : "動いている"}`;
-    if (l.last) txt += `<br>前回: ${l.last.rise_cm >= 0 ? "+" : ""}${l.last.rise_cm} cm 上昇、横ずれ ${l.last.drift_cm} cm`;
-    html += row("左腕の持ち上げ", txt, l.active ? "ok" : "");
-  }
-  html += row("再計画", `${status.execute_steps} ステップごと（${(status.execute_steps / 30 * 1000).toFixed(0)} ms）`);
   $("status").innerHTML = html;
   const log = $("log"), atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
   log.textContent = (status.log || []).join("\n");
   if (atBottom) log.scrollTop = log.scrollHeight;
-  draw();
+  draw(); drawForce();
 }
 
 async function poll() {
@@ -320,7 +405,6 @@ async function poll() {
     const s = await r.json();
     if (drag) s.bbox = status.bbox;
     status = s;
-    updateSnapshot();
     updateSpeech();
     renderVoice();
     render();
@@ -328,11 +412,11 @@ async function poll() {
     $("mode").textContent = "ノードに接続できません";
     $("mode").className = "badge stopped";
   }
-  setTimeout(poll, 200);
+  setTimeout(poll, 100);
 }
 function refreshView() {
   const v = new Image();
-  v.onload = () => { $("view").src = v.src; setTimeout(refreshView, 400); };
+  v.onload = () => { $("view").src = v.src; setTimeout(refreshView, 300); };
   v.onerror = () => setTimeout(refreshView, 1000);
   v.src = "/view.jpg?t=" + Date.now();
 }
@@ -360,7 +444,7 @@ $("textform").onsubmit = (e) => {
   e.preventDefault();
   const text = $("textin").value.trim();
   if (!text) return;
-  if (status.mode === "running") act("voice_stop");
+  if (status.mode === "running" || status.mode === "retreating") act("voice_stop");
   post("/text", { text });
   $("textin").value = "";
 };
@@ -458,7 +542,7 @@ function frame(raw, filt) {
       vad.speaking = true; vad.off = 0; vad.voiced = vad.on; vad.onsets++;
       vad.frames = vad.pre.slice(); vad.pre = [];
       // Stop first; understand later.
-      if (status.mode === "running" || status.mode === "returning") act("voice_stop");
+      if (status.mode === "running" || status.mode === "returning" || status.mode === "retreating") act("voice_stop");
     }
   } else {
     vad.frames.push(raw.slice());
@@ -502,7 +586,7 @@ function updateSpeech() {
   const done = () => { speakingTTS = false; ttsTail = performance.now() + 400; post("/speech_done", { id: sp.id }); };
   if (!sp.audio) { done(); return; }
   speakingTTS = true;
-  const a = new Audio(`/tts/${sp.id}.mp3`);
+  const a = new Audio(`/tts/${sp.id}.wav`);
   a.onended = done; a.onerror = done;
   a.play().catch(done);
 }

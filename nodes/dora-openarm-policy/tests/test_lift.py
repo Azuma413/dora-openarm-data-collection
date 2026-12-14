@@ -14,8 +14,24 @@ def test_the_torch_chain_matches_mujoco(fk):
     assert fk.check(trials=10) < 1e-9
 
 
+def test_the_press_waits_hold_s_with_the_right_hand_at_the_press_point(fk):
+    det = PressDetector(LiftParams(hold_s=5.0))
+    left = np.array([0.28, 0.08, -0.14])
+    right = np.array([0.29, 0.03, -0.26])  # 12 cm below, 5 cm apart
+    # Still for 0.5 s starts the press; it fires 5 s later, the right hand rubbing
+    # (moving at the press point) meanwhile.
+    fired = [det.update(t / 50, right + (0 if t < 30 else 0.004 * np.sin(t / 3)) * np.array([1, 0, 0]), left) for t in range(300)]
+    assert not any(fired[:270]) and fired[-1]
+    # Leaving the press point starts it over.
+    det.reset()
+    out = [det.update(t / 50, right, left) for t in range(150)]
+    out += [det.update(t / 50, right + [0, -0.3, 0], left) for t in range(150, 160)]
+    out += [det.update(t / 50, right, left) for t in range(160, 300)]
+    assert not any(out)
+
+
 def test_the_press_needs_both_hands_still_and_the_right_one_below(fk):
-    det = PressDetector(LiftParams())
+    det = PressDetector(LiftParams(hold_s=0.0))
     left = np.array([0.28, 0.08, -0.14])
     right = np.array([0.29, 0.03, -0.26])  # 12 cm below, 5 cm apart
     fired = [det.update(t / 50, right, left) for t in range(40)]  # 0.8 s still

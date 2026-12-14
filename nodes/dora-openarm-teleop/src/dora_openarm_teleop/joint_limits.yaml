@@ -41,7 +41,9 @@ joint_limits:
     - [-1.570796, 1.570796]  # joint3  [P]:32
     - [0.0, 2.443461]        # joint4  [P]:33
     - [-1.570796, 1.570796]  # joint5  [P]:34
-    - [-0.785398, 0.785398]  # joint6  [P]:35
+    - [-0.19, 0.785398]      # joint6  [P]:35 upper. Lower: measured on the robot (2026-12-14): past
+                             # -9.8 deg the left J6 motor presses its connector and drops off
+                             # the CAN bus; -0.19 + limit_margin 0.05 holds it at -8 deg.
     - [-1.570796, 1.570796]  # joint7  [P]:36
     - [0.0, 0.7854]          # gripper [M]:229,358 ([D]:37 is -0.4 1.0472, [P]:37 -0.4 1.047198)
 

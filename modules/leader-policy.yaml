@@ -36,6 +36,7 @@ module:
     - camera_head_left
     - camera_head_right
     - camera_wrist_right
+    - camera_head_depth
     - command
     - state_right
     - state_left
@@ -126,16 +127,51 @@ nodes:
       LIFT_HEIGHT: "${LIFT_HEIGHT:-0.10}"
       LIFT_DURATION: "${LIFT_DURATION:-1.0}"
       LIFT_GUIDANCE: "${LIFT_GUIDANCE:-0.1}"
+      # Steer the left fingertips to the bbox's top projected onto the back (head
+      # depth + configs/head_camera.json), and once they are on the back steer the
+      # right arm to where it presses the patch (place.py, VLS): on/off, strengths.
+      PLACE_GUIDE: "${PLACE_GUIDE:-on}"
+      PLACE_GUIDANCE: "${PLACE_GUIDANCE:-0.8}"
+      PLACE_TOP_FRAC: "${PLACE_TOP_FRAC:-0.1}"
+      RIGHT_START: "${RIGHT_START:-off}"
+      RIGHT_START_GUIDANCE: "${RIGHT_START_GUIDANCE:-2.0}"
+      HEAD_CAMERA: "${HEAD_CAMERA:-configs/head_camera.json}"
+      # Press the left fingertips into the back once they are in front of the target,
+      # holding the command PRESS_GAP_M past them (~340 N/m: 0.015 m is ~5 N), and
+      # take them as on the back when that blocks them (press.py).
+      PLACE_PRESS: "${PLACE_PRESS:-on}"
+      PRESS_GAP_M: "${PRESS_GAP_M:-0.015}"
+      # Until the right hand holds the patch: a new bbox (UI or voice) or a failed
+      # placement (stopped on the back > 5 cm from the target, or stalled away from it)
+      # retreats the left fingertips RETREAT_M off the back, brings the right arm back
+      # to where the episode started, and runs the policy again; after RECOVER_MAX
+      # retries for failures the arms go back and the episode ends as "fail".
+      RECOVER: "${RECOVER:-on}"
+      RECOVER_MAX: "${RECOVER_MAX:-2}"
+      RETREAT_M: "${RETREAT_M:-0.08}"
+      # After the left-arm lift keep the right hand's strokes on the patch, below
+      # where the left fingertips held it (place.py), and ease back to end the
+      # episode 16 s after the lift (26 s after the patch went on if it never lifts).
+      STROKE_GUIDE: "${STROKE_GUIDE:-on}"
+      STROKE_GUIDANCE: "${STROKE_GUIDANCE:-0.8}"
+      AUTO_END: "${AUTO_END:-on}"
+      AUTO_END_AFTER_LIFT_S: "${AUTO_END_AFTER_LIFT_S:-16}"
+      AUTO_END_AFTER_CONTACT_S: "${AUTO_END_AFTER_CONTACT_S:-26}"
+      AUTO_END_MAX_S: "${AUTO_END_MAX_S:-45}"
       # rad/s for the joint that moves most when easing back to the clutch.
       RETURN_SPEED: "${RETURN_SPEED:-0.3}"
       POLICY_UI_PORT: "${POLICY_UI_PORT:-8010}"
-      # The voice assistant. The OpenAI key comes from .env at the repository
-      # root (see .env.example), never from here.
+      # Every run (Start .. stop) is recorded: images, depth, chunks, joints, torques.
+      POLICY_RUN_LOG: "${POLICY_RUN_LOG:-on}"
+      POLICY_RUN_LOG_DIR: "${POLICY_RUN_LOG_DIR:-out/policy-runs}"
+      # The voice assistant: speech recognition (ReazonSpeech k2 on this PC's CPU) and speech
+      # (a local VOICEVOX engine) here, the decisions on the user's ChatGPT plan
+      # (Sign in with ChatGPT: scripts/chatgpt-login once).
       PATCH_PRESETS: "${PATCH_PRESETS:-configs/patch_presets.yaml}"
       VLM_MODEL: "${VLM_MODEL:-gpt-6.2-sol}"
-      STT_MODEL: "${STT_MODEL:-gpt-4o-transcribe}"
-      TTS_MODEL: "${TTS_MODEL:-gpt-4o-mini-tts}"
-      TTS_VOICE: "${TTS_VOICE:-alloy}"
+      STT_MODEL: "${STT_MODEL:-reazonspeech-k2-v2}"
+      VOICEVOX_URL: "${VOICEVOX_URL:-http://127.0.0.1:50021}"
+      VOICEVOX_SPEAKER: "${VOICEVOX_SPEAKER:-14}"
     inputs:
       tick: _mod/tick
       ik_right: ik/position_right
@@ -149,6 +185,9 @@ nodes:
         queue_size: 1
       camera_wrist_right:
         source: _mod/camera_wrist_right
+        queue_size: 1
+      camera_head_depth:
+        source: _mod/camera_head_depth
         queue_size: 1
       command: _mod/command
       gate_state: gate/gate_state

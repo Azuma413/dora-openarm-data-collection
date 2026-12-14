@@ -16,6 +16,9 @@ is replaced by a subclass that
 * sends the commands' own joint velocity as dq (``--velocity-ff``). With dq = 0
   the damping term brakes every motion, and the arm trails a moving target by
   kd / kp seconds: 39 ms at the config's J1 gains, 138 ms at these, and
+* optionally (``--slip-release``, per arm) eases how hard the joint springs press
+  the fingertips into a surface along ``--normal`` while friction holds the arm
+  that the commands push along it (normal_limit.py), and
 * adds each joint's friction to tau in the direction the commands move, while
   the joint trails its command that way (``--friction``). A joint only slides
   once its spring pulls harder than its friction, so without this the arm
@@ -53,6 +56,7 @@ import numpy as np
 
 from dora_openarm_teleop.gravity import ARM_DOF, ArmGravity
 from dora_openarm_teleop.ik_node import split_argv
+from dora_openarm_teleop.normal_limit import DEFAULT_NORMAL, SlipRelease
 
 # kp for joints 1-7 (the driver config's openarm_pedestal: 70 70 70 60 10 10 10).
 # About 3.5x softer at the shoulder and elbow: at dora-openarm's start pose a
@@ -103,6 +107,10 @@ class ImpedanceSettings:
     velocity_ff: float = 1.0
     # Nm per joint added along the commands' motion (zeros: none).
     friction: tuple[float, ...] = DEFAULT_FRICTION
+    # Arms ("right", "left") whose press into a surface along `normal` (arm_origin)
+    # is eased while friction holds them (normal_limit.py); empty: none.
+    slip_release: tuple[str, ...] = ()
+    normal: tuple[float, ...] = DEFAULT_NORMAL
 
     def __post_init__(self) -> None:
         for name in ("kp", "kd", "tau_limit", "friction"):
@@ -123,6 +131,10 @@ class ImpedanceSettings:
             raise ValueError("velocity_ff must be in [0, 1]")
         if not all(0.0 <= f <= MAX_FRICTION for f in self.friction):
             raise ValueError(f"friction must be in [0, {MAX_FRICTION}] Nm")
+        if not set(self.slip_release) <= {"right", "left"}:
+            raise ValueError(f"slip_release takes right and/or left, got {self.slip_release!r}")
+        if len(self.normal) != 3 or not math.hypot(*self.normal) > 0.0:
+            raise ValueError("normal must be a nonzero 3-vector")
 
 
 def feedforward(
@@ -195,8 +207,18 @@ class FeedforwardArm:
         friction: Sequence[float] | None = None,
         friction_speed: float = FRICTION_SPEED,
         measured: Callable[[], np.ndarray | None] | None = None,
+        normal_limit: SlipRelease | None = None,
+        tau_limit: Sequence[float] = TAU_LIMIT,
+        log: Callable[[str], None] = _log,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._arm = arm
+        self._normal_limit = normal_limit
+        self._tau_limit = np.asarray(tau_limit, dtype=float)
+        self._log = log
+        self._clock = clock
+        self._limit_since = clock()
+        self._limit_stats: list[tuple[float, float]] = []
         self._tau = tau
         self._velocity = velocity
         self._velocity_ff = velocity_ff
@@ -216,12 +238,41 @@ class FeedforwardArm:
             dq = self._velocity_ff * moving
             if self._friction is not None:
                 tau = tau + self._friction_torque(q, moving, np.array([p.kp for p in params]))
+        if self._normal_limit is not None and self._measured is not None:
+            tau = tau + self._normal_torque(params)
         return self._arm.mit_control_all(
             [
                 oa.MITParam(p.kp, p.kd, p.q, p.dq + float(v), p.tau + float(t))
                 for p, v, t in zip(params, dq, tau, strict=True)
             ]
         )
+
+    def _normal_torque(self, params: Sequence[Any]) -> np.ndarray:
+        """The normal-force limit's torque for this command (zeros before the first state)."""
+        measured = self._measured()
+        if measured is None:
+            return np.zeros(len(params))
+        limit = self._normal_limit
+        assert limit is not None
+        correction = limit.torque(
+            np.array([p.q for p in params]), np.asarray(measured, dtype=float), np.array([p.kp for p in params])
+        )
+        correction = np.clip(correction, -self._tau_limit, self._tau_limit)
+        self._limit_stats.append(limit.last)
+        now = self._clock()
+        if now - self._limit_since >= 10.0:
+            into = max(i for i, _, _ in self._limit_stats)
+            eased = [(i, a) for i, _, a in self._limit_stats if math.isfinite(a)]
+            text = (
+                f"eased in {len(eased)}/{len(self._limit_stats)} commands, down to {min(a for _, a in eased):.1f} N"
+                if eased
+                else "never eased"
+            )
+            self._log(
+                f"{limit.side}: springs into the surface up to {into:.1f} N over {now - self._limit_since:.0f} s; {text}"
+            )
+            self._limit_since, self._limit_stats = now, []
+        return correction
 
     def _friction_torque(self, q: np.ndarray, moving: np.ndarray, kp: np.ndarray) -> np.ndarray:
         assert self._friction is not None
@@ -290,6 +341,10 @@ def impedance_driver(base: type, settings: ImpedanceSettings, default_config: Ca
             )
             # After the base class has read the motors: from here on every MIT
             # command, the start and stop moves included, carries the feedforward.
+            side = arm_side.removesuffix("_arm")
+            normal_limit = (
+                SlipRelease(side, settings.normal, settings.scene) if side in settings.slip_release else None
+            )
             self.openarm = FeedforwardOpenArm(
                 self.openarm,
                 self._feedforward,
@@ -297,6 +352,8 @@ def impedance_driver(base: type, settings: ImpedanceSettings, default_config: Ca
                 velocity_ff=settings.velocity_ff,
                 friction=friction,
                 measured=self._measured_joints,
+                normal_limit=normal_limit,
+                tau_limit=settings.tau_limit,
             )
 
         def _measured_joints(self) -> np.ndarray | None:
@@ -442,6 +499,20 @@ def build_parser() -> argparse.ArgumentParser:
         f"{','.join(f'{v:g}' for v in DEFAULT_FRICTION)})",
     )
     parser.add_argument(
+        "--slip-release",
+        type=lambda text: tuple(v.strip() for v in str(text).split(",") if v.strip()),
+        default=environ.get("IMPEDANCE_SLIP_RELEASE", ""),
+        help="arms (right,left) whose press along --normal is eased while friction holds them; "
+        "empty for none (default: $IMPEDANCE_SLIP_RELEASE)",
+    )
+    parser.add_argument(
+        "--normal",
+        type=lambda text: tuple(float(v) for v in text.split(",")) if str(text).strip() else DEFAULT_NORMAL,
+        default=environ.get("IMPEDANCE_NORMAL", ""),
+        help="into the surface, arm_origin x,y,z (default: $IMPEDANCE_NORMAL, else "
+        f"{','.join(f'{v:g}' for v in DEFAULT_NORMAL)}: a mannequin's back in front of the pedestal)",
+    )
+    parser.add_argument(
         "--latency-log-s",
         type=float,
         default=float(environ.get("LATENCY_LOG_S") or 10.0),
@@ -463,6 +534,8 @@ def settings_from_args(args: argparse.Namespace) -> ImpedanceSettings | None:
         scene=args.scene,
         velocity_ff=args.velocity_ff,
         friction=args.friction if args.friction is not None else DEFAULT_FRICTION,
+        slip_release=args.slip_release,
+        normal=args.normal,
     )
 
 
@@ -492,6 +565,7 @@ def main(argv: list[str] | None = None) -> None:
             f"kp={','.join(f'{v:g}' for v in settings.kp)} kd={kd} "
             f"gravity_scale={settings.gravity_scale:g} velocity_ff={settings.velocity_ff:g} "
             f"friction={','.join(f'{v:g}' for v in settings.friction)} "
+            f"slip_release={','.join(settings.slip_release) or 'off'} normal={settings.normal} "
             f"scene={settings.scene}"
         )
     sys.argv = ["dora-openarm", *rest]

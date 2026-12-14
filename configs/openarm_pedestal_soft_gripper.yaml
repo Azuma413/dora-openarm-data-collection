@@ -37,7 +37,7 @@ joint_limits:
     - [-1.5708, 1.5708]     # joint3
     - [0.0, 2.4435]         # joint4
     - [-1.5708, 1.5708]     # joint5
-    - [-0.7854, 0.7854]     # joint6
+    - [-0.7854, 0.7854]     # joint6 (the gate keeps the left J6 above -8 deg: joint_limits.yaml)
     - [-1.5708, 1.5708]     # joint7
     - [-0.4, 1.0472]        # joint8
 
@@ -116,11 +116,17 @@ start:
       duration: 2
 
 # Stop configuration
+# The left arm stops with J5 at -85 deg and J6 at +15 deg before it goes limp. With
+# J5 at 0 gravity turned a limp J6 negative (0.37-0.53 Nm, more than its ~0.13 Nm
+# friction) until it pressed its connector (past -9.8 deg, measured) and the motor
+# dropped off the bus at the next start; it was found at -38 deg. With J5 near -90
+# J6's axis is about vertical: under 0.05 Nm anywhere in -8..+42 deg (the MJCF's
+# gravity, dora_openarm_teleop.gravity).
 stop:
   moves:
     - name: "initial"
       position:
         right_arm: [0.0, 0.0, -0.0, 1.5707963267948966, 0.0, 0.0, 0.0, 0.0]
-        left_arm: [-0.0, 0.0, 0.0, 1.5707963267948966, 0.0, 0.0, 0.0, 0.0]
+        left_arm: [-0.0, 0.0, 0.0, 1.5707963267948966, -1.4835, 0.2618, 0.0, 0.0]
       hz: 50
       duration: 2

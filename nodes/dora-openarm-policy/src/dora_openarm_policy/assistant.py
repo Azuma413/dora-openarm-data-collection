@@ -1,7 +1,7 @@
 """Voice dialogue: decide where the patch goes with a VLM, then take corrections.
 
 The browser does the listening: it detects speech locally (so a voice stops the
-robot at once, before anything reaches OpenAI), records the utterance and posts
+robot at once, before anything is transcribed), records the utterance and posts
 it here. This thread transcribes it, asks the VLM what to do, speaks the reply
 (the browser plays it) and asks the robot loop to act through the same request
 queue the UI buttons use.
@@ -29,6 +29,8 @@ import queue
 import threading
 import time
 import traceback
+import urllib.parse
+import urllib.request
 import wave
 from typing import Any, Protocol
 
@@ -36,6 +38,7 @@ import numpy as np
 
 from dora_openarm_policy.presets import Presets, annotate
 
+SAY_TOO_LATE = "もう右手で湿布を押さえたので、貼る位置は変えられません。続ける場合は「続けて」と言ってください。"
 LOCATE = "locate"
 EXECUTE = "execute"
 
@@ -100,6 +103,7 @@ CORRECT_INSTRUCTIONS = """あなたは、人に湿布を貼るロボットの音
 - ask: 意図が分からない。reply で短く聞き返す。
 
 注意:
+- 書き起こしの「した」は「下」の誤認識のことがあります（例:「もう少しした」=「もう少し下」）。
 - 上下は体の上下（頭の方が上）。左右は貼られる人自身の左右です。{sides}「画面の右」のように画像の向きで言われたら、画像の向きに従う。体の方向を画像上の dx_steps / dy_steps に直してください。
 - adjust 以外では dx_steps と dy_steps は 0。relocate 以外では preset_id は null。
 - reply は音声で読み上げます。日本語で 1 文、短く（例:「少し上にずらします」）。
@@ -131,6 +135,53 @@ def wav_peak_dbfs(wav: bytes) -> float | None:
         return None
     x = np.frombuffer(frames, np.int16).astype(np.float64) / 32768.0
     return float(20 * np.log10(np.percentile(np.abs(x), 99.9) + 1e-12))
+
+
+class SpeechGate:
+    """Only the speech in an utterance goes to Whisper: Silero VAD (a trained speech
+    detector, on the CPU) finds it; with none, nothing is transcribed.
+
+    Whisper writes text for sounds that are not speech: on 2026-12-15 a 1.7 s thump
+    below 200 Hz before the microphone was muted (-17..-45 dBFS) came out as
+    「ご視聴ありがとうございました」, as confident as real speech (mean token log
+    probability -0.18; the speech -0.02..-0.22), and Whisper's own no-speech
+    probability was 0.000 for both. A high-pass filter left it at speech level. Silero
+    gave that sound at most 0.10 speech probability and each of 11 recorded
+    utterances 1.00, and over the 40 s take it found the 11 utterances and not it."""
+
+    # Kept around each speech span. 0.2 s lost word edges in noise: real utterances in
+    # cafeteria noise at 5 dB came out exact 24/33 (27/33 uncut); 0.5 s gave 27/33, and
+    # speech running straight into the mute (no pause) 11/11, the sound alone nothing.
+    PAD_S = 0.5
+
+    def __init__(self) -> None:
+        from silero_vad import load_silero_vad
+
+        self.model = load_silero_vad()
+        self._lock = threading.Lock()
+
+    def speech(self, wav: bytes) -> tuple[bytes | None, float, float]:
+        """(WAV of the speech spans only, or None; seconds of speech; seconds dropped)."""
+        import torch
+        from silero_vad import get_speech_timestamps
+
+        x = wav_to_16k(wav)
+        with self._lock:
+            spans = get_speech_timestamps(torch.from_numpy(x), self.model, sampling_rate=16000)
+        if not spans:
+            return None, 0.0, len(x) / 16000
+        pad = int(self.PAD_S * 16000)
+        keep = np.zeros(len(x), bool)
+        for t in spans:
+            keep[max(0, t["start"] - pad) : min(len(x), t["end"] + pad)] = True
+        speech_s = sum(t["end"] - t["start"] for t in spans) / 16000
+        out = io.BytesIO()
+        with wave.open(out, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(np.clip(np.round(x[keep] * 32767), -32768, 32767).astype(np.int16).tobytes())
+        return out.getvalue(), speech_s, float((~keep).sum()) / 16000
 
 
 def normalize_wav(wav: bytes) -> tuple[bytes, float]:
@@ -167,53 +218,174 @@ class Backend(Protocol):
     def decide(self, instructions: str, prompt: str, image_jpeg: bytes, schema: dict, name: str) -> dict: ...
 
 
-class OpenAIBackend:
-    """Speech to text, the VLM and text to speech on the OpenAI API."""
+class LocalWhisper:
+    """Speech to text on this PC's GPU (transformers Whisper), loaded in the background."""
 
-    def __init__(self, api_key: str, vlm_model: str, stt_model: str, tts_model: str, tts_voice: str) -> None:
-        from openai import OpenAI
+    def __init__(self, model_id: str, device: str = "cuda", log=print) -> None:
+        self.model_id, self.device, self.log = model_id, device, log
+        self.ready = threading.Event()
+        self.error: str | None = None
+        self._lock = threading.Lock()
+        threading.Thread(target=self._load, name="whisper-load", daemon=True).start()
 
-        self.client = OpenAI(api_key=api_key, timeout=30.0)
-        self.vlm_model, self.stt_model = vlm_model, stt_model
-        self.tts_model, self.tts_voice = tts_model, tts_voice
+    def _load(self) -> None:
+        try:
+            import torch
+            from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+            t0 = time.monotonic()
+            dtype = torch.float16 if self.device.startswith("cuda") else torch.float32
+            self.processor = AutoProcessor.from_pretrained(self.model_id)
+            self.model = AutoModelForSpeechSeq2Seq.from_pretrained(self.model_id, dtype=dtype).to(self.device).eval()
+            self.dtype = dtype
+            # The first generate() takes ~3 s (CUDA kernels): spend it now, not on the first voice.
+            with torch.inference_mode():
+                noise = np.random.default_rng(0).normal(0.0, 0.02, 32000).astype(np.float32)
+                feats = self.processor(noise, sampling_rate=16000, return_tensors="pt")
+                for _ in range(2):
+                    self.model.generate(feats.input_features.to(self.device, dtype), language="ja",
+                                        task="transcribe", max_new_tokens=32)
+            self.log(f"assistant: speech recognition {self.model_id} loaded in {time.monotonic() - t0:.0f} s")
+        except Exception as error:  # noqa: BLE001 - shown in the UI
+            self.error = f"{type(error).__name__}: {error}"
+            self.log(f"assistant: speech recognition failed to load: {self.error}")
+        finally:
+            self.ready.set()
 
     def transcribe(self, wav: bytes) -> str:
-        result = self.client.audio.transcriptions.create(
-            model=self.stt_model,
-            file=("speech.wav", io.BytesIO(wav), "audio/wav"),
-            language="ja",
-            # No vocabulary prompt: given motor noise, the model transcribed the
-            # prompt's words ("右肩", "続けて") as if they had been said.
-        )
-        return str(getattr(result, "text", "") or "").strip()
+        if not self.ready.wait(120.0) or self.error:
+            raise RuntimeError(f"speech recognition not available: {self.error or 'still loading'}")
+        import torch
+
+        audio = wav_to_16k(wav)
+        with self._lock, torch.inference_mode():
+            feats = self.processor(audio, sampling_rate=16000, return_tensors="pt").input_features
+            ids = self.model.generate(
+                feats.to(self.device, self.dtype), language="ja", task="transcribe", max_new_tokens=128
+            )
+        return str(self.processor.batch_decode(ids, skip_special_tokens=True)[0]).strip()
+
+
+class LocalReazon:
+    """Speech to text with ReazonSpeech k2 v2 (Japanese, sherpa-onnx on the CPU), loaded
+    in the background. Chosen on 2026-12-15 over Whisper large-v3-turbo and three other
+    Japanese models: real utterances in cafeteria noise at 0 dB came out right 26/33 by
+    reading (Whisper 15/33), 31/33 at 5 dB, ~0.1 s each; it often writes kana
+    (「とまって」), which the model reading it understands."""
+
+    def __init__(self, log=print, threads: int = 4) -> None:
+        self.log, self.threads = log, threads
+        self.ready = threading.Event()
+        self.error: str | None = None
+        self._lock = threading.Lock()
+        threading.Thread(target=self._load, name="reazon-load", daemon=True).start()
+
+    def _load(self) -> None:
+        try:
+            from reazonspeech.k2.asr import audio_from_numpy, load_model, transcribe
+
+            t0 = time.monotonic()
+            self.model = load_model(device="cpu", precision="fp32", language="ja")
+            self._audio, self._transcribe = audio_from_numpy, transcribe
+            self._transcribe(self.model, self._audio(np.zeros(16000, np.float32), 16000))  # warm-up
+            self.log(f"assistant: speech recognition ReazonSpeech k2 v2 loaded in {time.monotonic() - t0:.0f} s")
+        except Exception as error:  # noqa: BLE001 - shown in the UI
+            self.error = f"{type(error).__name__}: {error}"
+            self.log(f"assistant: speech recognition failed to load: {self.error}")
+        finally:
+            self.ready.set()
+
+    def transcribe(self, wav: bytes) -> str:
+        if not self.ready.wait(120.0) or self.error:
+            raise RuntimeError(f"speech recognition not available: {self.error or 'still loading'}")
+        with self._lock:
+            return str(self._transcribe(self.model, self._audio(wav_to_16k(wav), 16000)).text).strip()
+
+
+def wav_to_16k(wav: bytes) -> np.ndarray:
+    """Mono float32 at 16 kHz from a 16-bit PCM WAV."""
+    with wave.open(io.BytesIO(wav)) as w:
+        rate, channels = w.getframerate(), w.getnchannels()
+        x = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768.0
+    if channels > 1:
+        x = x.reshape(-1, channels).mean(axis=1)
+    if rate != 16000:
+        from scipy.signal import resample_poly
+
+        g = np.gcd(16000, rate)
+        x = resample_poly(x, 16000 // g, rate // g).astype(np.float32)
+    return x
+
+
+# Words VOICEVOX 0.26 reads wrong, spelled so it reads them right (checked with
+# /audio_query): 少し上 -> ショオシジョオ, 肩甲骨 -> カタカブトコツ.
+VOICEVOX_READINGS = (("少し上", "すこし上"), ("肩甲骨", "けんこうこつ"))
+
+
+class Voicevox:
+    """Text to speech with a local VOICEVOX engine (docker voicevox/voicevox_engine): WAV."""
+
+    def __init__(self, url: str, speaker: int) -> None:
+        self.url, self.speaker = url.rstrip("/"), int(speaker)
+
+    def check(self) -> str:
+        with urllib.request.urlopen(f"{self.url}/version", timeout=3) as r:
+            return r.read().decode().strip('"')
 
     def speak(self, text: str) -> bytes:
-        response = self.client.audio.speech.create(
-            model=self.tts_model,
-            voice=self.tts_voice,
-            input=text,
-            instructions="日本語で、落ち着いた丁寧な口調で、はっきり話してください。",
-            response_format="mp3",
+        for written, spoken in VOICEVOX_READINGS:
+            text = text.replace(written, spoken)
+        q = urllib.parse.urlencode({"text": text, "speaker": self.speaker})
+        req = urllib.request.Request(f"{self.url}/audio_query?{q}", data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=20) as r:
+            query = r.read()
+        req = urllib.request.Request(
+            f"{self.url}/synthesis?speaker={self.speaker}", data=query, headers={"Content-Type": "application/json"}
         )
-        return response.read()
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read()
+
+
+class LocalChatGPTBackend:
+    """Speech to text and text to speech on this PC; the decisions on the user's
+    ChatGPT plan (Sign in with ChatGPT, chatgpt.py), which allows only the Responses API."""
+
+    def __init__(self, auth, vlm_model: str, stt, tts: Voicevox, log=print, gate=None) -> None:
+        self.auth, self.vlm_model, self.stt, self.tts, self.log = auth, vlm_model, stt, tts, log
+        self.gate = gate  # SpeechGate: only speech is transcribed
+        # Whether the plan route takes json_schema output; found out on the first call.
+        self._schema_ok = True
+
+    def transcribe(self, wav: bytes) -> str:
+        return self.stt.transcribe(wav)
+
+    def speak(self, text: str) -> bytes:
+        return self.tts.speak(text)
 
     def decide(self, instructions: str, prompt: str, image_jpeg: bytes, schema: dict, name: str) -> dict:
+        from dora_openarm_policy.chatgpt import ChatGPTError, respond
+
         image = "data:image/jpeg;base64," + base64.b64encode(image_jpeg).decode()
-        response = self.client.responses.create(
-            model=self.vlm_model,
-            instructions=instructions,
-            input=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": prompt},
-                        {"type": "input_image", "image_url": image},
-                    ],
-                }
-            ],
-            text={"format": {"type": "json_schema", "name": name, "schema": schema, "strict": True}},
+        content = [{"type": "input_text", "text": prompt}, {"type": "input_image", "image_url": image}]
+        if self._schema_ok:
+            try:
+                text = respond(
+                    self.auth, self.vlm_model, instructions, content,
+                    {"type": "json_schema", "name": name, "schema": schema, "strict": True},
+                )
+                return json.loads(text)
+            except ChatGPTError as error:
+                if error.code != "subscription_sharing_unsupported_capability" and not str(error.param or "").startswith("text"):
+                    raise
+                self._schema_ok = False
+                self.log(f"assistant: the ChatGPT plan refuses json_schema output ({error}); asking for JSON in the text")
+        text = respond(
+            self.auth, self.vlm_model,
+            instructions + "\n\n出力は、次の JSON スキーマに従う JSON オブジェクト 1 つだけにしてください（前後に何も書かない）:\n"
+            + json.dumps(schema, ensure_ascii=False),
+            content,
         )
-        return json.loads(response.output_text)
+        return json.loads(text[text.index("{") : text.rindex("}") + 1])
 
 
 class Assistant:
@@ -227,8 +399,12 @@ class Assistant:
         speech_timeout_s: float = 20.0,
         ready_timeout_s: float = 120.0,
         setup_error: str | None = None,
+        voice_log_dir: str | None = None,
     ) -> None:
         self.shared = shared
+        # Every utterance the browser sends (WAV as received) and what was heard, to
+        # measure the speech recognition on real voices afterwards.
+        self.voice_log_dir = voice_log_dir
         self.presets = presets
         self.backend = backend
         self.log = log
@@ -279,6 +455,10 @@ class Assistant:
             self.reset()
 
     def poll(self, now: float) -> None:
+        stt = getattr(self.backend, "stt", None)
+        if stt is not None and stt.ready.is_set() != getattr(self, "_stt_seen", None):
+            self._stt_seen = stt.ready.is_set()
+            self._publish()
         if self._after_speech is not None and now > self._after_speech[2]:
             # The browser never said it finished (closed, muted): go on anyway.
             _, then, _ = self._after_speech
@@ -316,23 +496,50 @@ class Assistant:
         if self.backend is None:
             self.log(f"assistant: voice ignored ({self.error})")
             return
-        peak = wav_peak_dbfs(wav)
-        if peak is not None and peak < MIN_SPEECH_PEAK_DBFS:
+        gate = getattr(self.backend, "gate", None)
+        if gate is not None:
+            wav, speech_s, dropped_s = gate.speech(wav)
+            if wav is not None and dropped_s > 0.5:
+                self.log(f"assistant: {speech_s:.1f} s of speech kept, {dropped_s:.1f} s without speech dropped")
+        peak = None if wav is None else wav_peak_dbfs(wav)
+        if wav is None or (peak is not None and peak < MIN_SPEECH_PEAK_DBFS):
             status = self._status()
             if status.get("mode") == "stopped" and status.get("reason") == "voice" and self.phase == EXECUTE:
                 # The browser stopped the robot for a sound that was not speech:
                 # nobody said anything, so carry on as before.
-                self.log(f"assistant: noise stopped the robot (peak {peak:.0f} dBFS); resuming")
+                why = "no speech in it" if wav is None else f"peak {peak:.0f} dBFS"
+                self.log(f"assistant: noise stopped the robot ({why}); resuming")
                 self._request("action", "start")
             else:
-                self.log(f"assistant: utterance dropped as noise (peak {peak:.0f} dBFS)")
+                why = "no speech in it" if wav is None else f"peak {peak:.0f} dBFS"
+                self.log(f"assistant: utterance dropped as noise ({why})")
             return
         self._set_busy("transcribing")
         wav, gain = normalize_wav(wav)
         if abs(gain - 1.0) > 0.05:
             self.log(f"assistant: utterance gain {20 * np.log10(gain):+.0f} dB")
+        t0 = time.monotonic()
         text = self.backend.transcribe(wav)
+        self._log_voice(wav, text, peak, time.monotonic() - t0)
         self._on_utterance(text, voice=True)
+
+    def _log_voice(self, wav: bytes, text: str, peak: float | None, seconds: float) -> None:
+        if not self.voice_log_dir:
+            return
+        try:
+            from pathlib import Path
+
+            d = Path(self.voice_log_dir)
+            d.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+            (d / f"{stamp}.wav").write_bytes(wav)
+            status = self._status()
+            entry = {"wav": f"{stamp}.wav", "heard": text, "peak_dbfs": None if peak is None else round(peak, 1),
+                     "stt_s": round(seconds, 3), "mode": status.get("mode"), "phase": self.phase}
+            with open(d / "voice.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError as error:
+            self.log(f"assistant: voice log: {error}")
 
     def _on_utterance(self, text: str, voice: bool) -> None:
         text = text.strip()
@@ -422,6 +629,11 @@ class Assistant:
         )
         action = result.get("action")
         reply = str(result.get("reply") or "").strip()
+        if action in ("adjust", "relocate") and (status.get("recovery") or {}).get("intervention_open") is False:
+            # The right hand has held the patch: it is on; the node refuses a new bbox now.
+            self.log(f"assistant: {action} refused (the right hand has held the patch)")
+            self._reply(SAY_TOO_LATE)
+            return
         if action == "adjust":
             dx, dy = int(result.get("dx_steps") or 0), int(result.get("dy_steps") or 0)
             moved, clamped = self.presets.shift(current, dx, dy)
@@ -498,6 +710,24 @@ class Assistant:
         self.busy = busy
         self._publish()
 
+    def _parts(self) -> dict:
+        """Readiness of each part, for the UI's start-up list."""
+        b = self.backend
+        stt = getattr(b, "stt", None)
+        if stt is None:
+            stt_state = None
+        elif getattr(stt, "error", None):
+            stt_state = f"error: {stt.error}"
+        else:
+            stt_state = "ready" if stt.ready.is_set() else "loading"
+        auth = getattr(b, "auth", None)
+        return {
+            "stt": stt_state,
+            "tts": None if b is None else "ready",
+            "chatgpt": None if auth is None else (auth.email or "signed in") if auth.signed_in else "signed out",
+            "model": getattr(b, "vlm_model", None),
+        }
+
     def _publish(self) -> None:
         status = {
             "enabled": self.backend is not None,
@@ -509,6 +739,7 @@ class Assistant:
             "speech": self.speech,
             "history": self.history[-20:],
             "waiting_to_start": self._start_by is not None,
+            "parts": self._parts(),
         }
         with self.shared.lock:
             self.shared.assistant_status = status

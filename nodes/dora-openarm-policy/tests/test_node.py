@@ -11,6 +11,7 @@ import pytest
 from dora_openarm_policy import web
 from dora_openarm_policy.main import PolicyNode, build_parser, qpos_array, resolve_defaults
 from dora_openarm_policy.model import decode_image
+from dora_openarm_policy.place import FINGERTIP_LOCAL
 
 
 class FakePolicy:
@@ -347,6 +348,9 @@ class FakeFK:
     def wrists(self, q16):
         return {"right": np.array([0.29, 0.03, -0.26]), "left": np.array([0.28, 0.08, -0.14 + 0.0 * q16[8]])}
 
+    def point(self, q16, side, local):
+        return self.wrists(q16)[side] + np.asarray(local)
+
 
 def test_the_lift_starts_on_a_press_once_per_run_and_steers_the_chunks(node, monkeypatch):
     node.policy = FakePolicy()
@@ -454,3 +458,24 @@ def test_pi05_lift_is_allowed_with_a_steerable_policy(node):
     node.wrists = FakeFK().wrists(np.zeros(16))
     node._start_lift(time.monotonic(), "test")
     assert node.lift_plan is not None, lines
+
+
+def test_the_lift_counts_as_the_patch_on_the_back_and_ends_the_placement_guidance(node):
+    """Run 20261214-224028: contact never read past the depth plane, so after the lift the
+    placement guidance kept pulling the left arm back to the back, and both arms shook."""
+    node.policy = FakeMemoryPolicy()
+    node.fk = FakeFK()
+    node.log = lambda line: None
+    feed_world(node)
+    node.bbox = [0.4, 0.4, 0.6, 0.6]
+    node.shared.requests.put(("action", "start"))
+    node.on_event(ev("tick", pa.array([0])))
+    node.wrists = FakeFK().wrists(np.zeros(16))
+    assert node.contact_at is None and node.patch_anchor is None
+    node._start_lift(time.monotonic(), "test")
+    assert node.contact_at is not None
+    np.testing.assert_allclose(node.patch_anchor, node.wrists["left"] + np.asarray(FINGERTIP_LOCAL))
+    node.lift_plan = None  # the lift over: no placement guidance whatever the target
+    node.place_target = object()
+    node.args.stroke_guide = False
+    assert node._steering(time.monotonic()) == {}

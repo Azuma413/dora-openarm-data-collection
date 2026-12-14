@@ -32,6 +32,7 @@ module:
     - camera_head_left
     - camera_head_right
     - camera_wrist_right
+    - camera_head_depth
     - command
     - state_right
     - state_left

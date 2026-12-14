@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from dora_openarm_policy import web
-from dora_openarm_policy.assistant import EXECUTE, LOCATE, SAY_STOPPED, Assistant
+from dora_openarm_policy.assistant import EXECUTE, LOCATE, SAY_STOPPED, SAY_TOO_LATE, Assistant
 from dora_openarm_policy.presets import Presets, annotate
 
 PRESETS_YAML = """
@@ -152,6 +152,20 @@ def test_a_correction_moves_the_bbox_in_steps_within_range_and_restarts(presets)
     assert "これ以上は動かせない" in backend.spoken[-1]
 
 
+def test_no_new_place_once_the_right_hand_has_held_the_patch(presets):
+    bbox = presets.normalized([600, 450, 700, 550])
+    a, shared, backend = make(
+        presets,
+        [{"reply": "上にずらします。", "action": "adjust", "dx_steps": 0, "dy_steps": -2, "preset_id": None}],
+        status={"mode": "stopped", "can_start": None, "bbox": bbox, "recovery": {"intervention_open": False}},
+    )
+    a.phase = EXECUTE
+    a.handle("text", "もっと上")
+    assert requests(shared) == [] and backend.spoken[-1] == SAY_TOO_LATE
+    a.handle("speech_done", a.speech["id"])
+    assert requests(shared) == []  # stays stopped
+
+
 def test_stop_and_noise_keep_the_robot_stopped(presets):
     bbox = presets.normalized([600, 450, 700, 550])
     a, shared, backend = make(
@@ -292,3 +306,31 @@ def test_a_grid_shows_cells_but_the_policy_gets_the_trained_size_bbox(tmp_path):
     np.testing.assert_allclose(grid.pixels(status["shown"]), [429.5, 380, 504.5, 455])
     _ok, jpeg = cv2.imencode(".jpg", np.zeros((720, 1280, 3), np.uint8))
     assert cv2.imdecode(np.frombuffer(annotate(jpeg.tobytes(), grid), np.uint8), 1).sum() > 0
+
+
+
+def test_only_speech_reaches_whisper(tmp_path):
+    """Silero on synthetic sounds: a low thump (like the one before the mute on
+    2026-12-15) gives no speech; a recorded-like vowel train is kept."""
+    import io as _io
+    import wave as _wave
+
+    from dora_openarm_policy.assistant import SpeechGate
+
+    def wav(x):
+        b = _io.BytesIO()
+        with _wave.open(b, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(np.round(np.clip(x, -1, 1) * 32767).astype(np.int16).tobytes())
+        return b.getvalue()
+
+    rng = np.random.default_rng(0)
+    thump = np.convolve(rng.standard_normal(32000), np.ones(200) / 200, "same") * 2.0  # < 100 Hz rumble
+    gate = SpeechGate()
+    out, speech_s, _ = gate.speech(wav(thump))
+    assert out is None and speech_s == 0.0
+    silence = np.zeros(16000)
+    out, speech_s, dropped = gate.speech(wav(np.concatenate([silence, silence])))
+    assert out is None and dropped == pytest.approx(2.0, abs=0.01)

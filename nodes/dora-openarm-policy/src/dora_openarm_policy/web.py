@@ -17,7 +17,7 @@ status the loop publishes.
     POST /assistant/reset   start the dialogue over
     POST /speed       {"speed": 0.05..1}, the chunks' playback speed, applied at once
     POST /vad_stats   what the browser's speech detection sees (logged every 10 s)
-    GET  /tts/<n>.mp3 spoken reply n
+    GET  /tts/<n>.wav spoken reply n (VOICEVOX WAV)
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ class Shared:
         self.snapshot_jpeg: bytes | None = None
         self.status: dict[str, Any] = {}
         self.requests: queue.Queue[tuple[str, Any]] = queue.Queue()
-        # The voice assistant's inbox, status and spoken replies (id -> mp3).
+        # The voice assistant's inbox, status and spoken replies (id -> audio).
         self.assistant_inbox: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.assistant_status: dict[str, Any] = {}
         self.tts: collections.OrderedDict[int, bytes] = collections.OrderedDict()
@@ -111,9 +111,9 @@ def make_handler(shared: Shared):
                     self._send(b"", "text/plain", HTTPStatus.NO_CONTENT)
                 else:
                     self._send(jpeg, "image/jpeg")
-            elif path.startswith("/tts/") and path.endswith(".mp3"):
+            elif path.startswith("/tts/") and path.endswith((".wav", ".mp3")):
                 try:
-                    speech_id = int(path[len("/tts/") : -len(".mp3")])
+                    speech_id = int(path[len("/tts/") : -len(".wav")])
                 except ValueError:
                     speech_id = -1
                 with shared.lock:
@@ -121,7 +121,7 @@ def make_handler(shared: Shared):
                 if audio is None:
                     self._send(b"not found", "text/plain", HTTPStatus.NOT_FOUND)
                 else:
-                    self._send(audio, "audio/mpeg")
+                    self._send(audio, "audio/wav" if audio[:4] == b"RIFF" else "audio/mpeg")
             elif path == "/head.mjpg":
                 self._stream()
             else:

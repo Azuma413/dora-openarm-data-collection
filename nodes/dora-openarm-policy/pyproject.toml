@@ -15,6 +15,9 @@ dependencies = [
   "opencv-python-headless",
   "pyarrow",
   "pyyaml",
+  "silero-vad",
+  "sherpa-onnx",
+  "reazonspeech-k2-asr @ git+https://github.com/reazon-research/ReazonSpeech.git#subdirectory=pkg/k2-asr",
   "torch",
   "torchvision",
 ]
